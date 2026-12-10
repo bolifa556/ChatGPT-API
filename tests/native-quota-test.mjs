@@ -125,6 +125,25 @@ try {
   assert.equal(fast('local', { tn: () => null }).serviceTierAccess, true);
   assert.equal(fast('remote', { tn: () => null }).serviceTierAccess, false);
   assert.equal(fast('remote', { tn: () => ({ authMethod: 'chatgpt' }) }).serviceTierAccess, true);
+  const currentFast = 'let a=host,m=(0,i.tn)(a),E=m?.authMethod==="chatgpt"||m?.authMethod==="personalAccessToken"||m?.authMethod==="amazonBedrock",C=m?.authMethod??null;let A=false,I={};let n=E&&!A&&null!=I?(0,i.W6)(I):null,f=n;return{serviceTierAccess:f,isLoading:A};';
+  const adaptedFast = scopeNativeQuota(currentFast, key);
+  assert.equal(adaptedFast.fastCount, 1);
+  const speed = new Function('host', 'i', adaptedFast.text);
+  const access = { fast: true, ultrafast: true }, restricted = { fast: true, ultrafast: false };
+  assert.deepEqual(speed('local', { tn: () => null, W6: () => restricted }).serviceTierAccess, access);
+  assert.deepEqual(speed('local', { tn: () => ({ authMethod: 'chatgpt' }), W6: () => restricted }).serviceTierAccess, restricted);
+  globalThis[key].gatewayOnly = true;
+  assert.deepEqual(speed('local', { tn: () => ({ authMethod: 'chatgpt' }), W6: () => restricted }).serviceTierAccess, access);
+  assert.equal(speed('remote', { tn: () => null, W6: () => restricted }).serviceTierAccess, null);
+  const currentSubmitSource = 'var R=n("a6kU");let reason=(0,i.read)(R.o,host),active={settings:{model}},reasons=[other,reason].filter(Boolean);let disabled=reasons.join(",");return{activeCollaborationMode:active,submitDisabledReasons:disabled};';
+  const currentSubmitAdapter = scopeNativeQuota(currentSubmitSource, key);
+  assert.equal(currentSubmitAdapter.submitCount, 1);
+  const submit = new Function('host', 'model', 'other', 'n', 'i', currentSubmitAdapter.text);
+  for (const [host, model, expected] of [['local', 'Gateway/model', 'permission-blocked'],
+    ['local', 'official', 'permission-blocked,reserve-limit,usage-limit'],
+    ['remote', 'Gateway/model', 'permission-blocked,reserve-limit,usage-limit']]) {
+    assert.equal(submit(host, model, 'permission-blocked', () => ({ o: usageReasons }), { read: value => value }).submitDisabledReasons, expected);
+  }
   for (const host of ['local', 'remote']) for (const model of ['Gateway/model', 'official', 'unknown', null]) {
     for (const hard of [false, true]) for (const ordinary of [false, true]) for (const otherBlock of [false, true]) {
       const invoke = source => new Function('host', 'model', 'otherBlock', 'n', 'i', source)(host, model, otherBlock,

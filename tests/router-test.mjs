@@ -53,6 +53,20 @@ function peer(name){
  });
  if(name==='official'){
   const wss=new WebSocketServer({noServer:true});server.on('upgrade',(req,socket,head)=>setTimeout(()=>{if(socket.destroyed)return;wss.handleUpgrade(req,socket,head,ws=>{ws.on('message',data=>{const e=JSON.parse(data);records.push({name,transport:'ws',event:e,headers:req.headers});for(const event of responseEvents(e))ws.send(JSON.stringify(event))});ws.on('error',()=>{})})},150));
+ } else {
+  const wss = new WebSocketServer({ server });
+  wss.on('connection', (socket, req) => {
+   socket.on('error', () => {});
+   socket.on('message', raw => {
+    const event = JSON.parse(raw);
+    records.push({name, transport:'ws', event, headers:req.headers});
+    if (event.model === 'GPT/gpt-6-sol') {
+     socket.send(JSON.stringify({ type:'error', status:400, error:{code:'unsupported_event',message:'WebSocket unavailable for this model'},stream_id:event.stream_id }));
+     return;
+    }
+    for (const frame of responseEvents(event)) socket.send(JSON.stringify(frame));
+   });
+  });
  }return server;
 }
 function run(args){return new Promise((resolve,reject)=>{const p=spawn(process.execPath,[path.join(root,'src/shim.mjs'),...args],{env:{...process.env,CODEX_HOME:path.join(fixture,'home'),CHATGPT_API_ROOT:fixture},windowsHide:true,stdio:['ignore','pipe','pipe']});children.push(p);let out='',err='';p.stdout.on('data',d=>out+=d);p.stderr.on('data',d=>err+=d);p.on('error',reject);p.on('exit',code=>code===0?resolve(out):reject(new Error(err||'exit '+code)))})}
@@ -90,7 +104,18 @@ try{
  }
  results.push('Native image file IDs resolve through the native read-only file service before API forwarding; original detail is preserved');
  const oldConnects=connects;await websocket(base,'gpt-6-sol',{authorization:'Bearer mock-gateway'});assert(connects>oldConnects);const wsRecord=records.find(x=>x.transport==='ws');assert.equal(wsRecord.event.model,'gpt-6-sol');assert.equal(wsRecord.headers.authorization,'Bearer mock-official');results.push('First WebSocket frame retained; official uses proxy; legacy provider uses local OAuth');
- const events=await websocket(base,'Other/test-model',{authorization:'Bearer mock-client-token','chatgpt-account-id':'client-account'});assert(events.some(e=>e.delta==='测试通过'));assert.equal(records.at(-1).headers['chatgpt-account-id'],undefined);results.push('Gateway WebSocket bridged to HTTP SSE, including Unicode and stream IDs');
+ const events=await websocket(base,'Other/test-model',{authorization:'Bearer mock-client-token','chatgpt-account-id':'client-account'});assert(events.some(e=>e.delta==='测试通过'));assert.equal(records.at(-1).headers['chatgpt-account-id'],undefined);assert.equal(records.at(-1).transport,'ws');
+ results.push('Custom Responses model uses upstream WebSocket, with Unicode and stream IDs');
+ const beforeUnsupported = records.length;
+ await websocket(base,'GPT/gpt-6-sol');
+ assert.deepEqual(records.slice(beforeUnsupported).map(x=>x.transport),['ws','http']);
+ const beforeCached = records.length;
+ await websocket(base,'GPT/gpt-6-sol');
+ assert.deepEqual(records.slice(beforeCached).map(x=>x.transport),['http']);
+ assert(Object.keys(JSON.parse(fs.readFileSync(path.join(fixture,'data/cache/websocket-compatibility.json'),'utf8')).unavailable).length);
+ await websocket(base,'Other/test-model');
+ assert.equal(records.at(-1).transport,'ws');
+ results.push('Unsupported WebSocket model falls back once and is cached without disabling the other model');
  const foreignHistory=[{type:'reasoning',id:'msg_thinking',summary:[]},{type:'custom_tool_call',id:'msg_tool',call_id:'call_original',name:'probe',input:'hello'},{type:'custom_tool_call_output',id:'ctco_original',call_id:'call_original',output:'ok'},{type:'web_search_call',id:'msg_search',status:'completed',action:{type:'search',query:'fixture'}},{role:'user',content:'Continue'}];
  const expected=foreignHistory.slice(1).map(x=>({...x,...(x.id==='msg_tool'?{id:'ctc_tool'}:x.id==='msg_search'?{id:'ws_search'}:{})}));
  await request(base,'gpt-6-sol',{input:foreignHistory});assert.deepEqual(records.at(-1).body.input,expected);

@@ -9,8 +9,12 @@ const file = path.join(fixture, 'context.json'), base = 'https://gateway.invalid
 try {
   assert.equal(DEFAULT_CONTEXT_WINDOW, 262000);
   assert.equal(tokenCount('1M'), 1000000); assert.equal(tokenCount('256k'), 256000);
+  assert.equal(tokenCount('1.001K'), 1001);
   for (const bad of [0, -1, Infinity, 'unlimited', {}, '128K tokens', 1.5]) assert.equal(tokenCount(bad), null);
   assert.equal(reportedCapacity({ context_length: 1000000, max_model_len: 32768 }), 32768);
+  assert.equal(reportedCapacity({ context_window: '256K', max_context_window: '1000K' }), 1000000);
+  assert.equal(reportedCapacity({ context_window: '256K', model_info: { max_context_window: '1000K' } }), 1000000);
+  assert.equal(reportedCapacity({ context_length: 1000000, limits: { max_model_len: 32768 } }), 32768);
   assert.equal(reportedCapacity({ max_output_tokens: 8192, max_tokens: 16384 }), null);
   assert.equal(reportedCapacity({ architecture: { context_length: 131072 } }), 131072);
   assert.equal(contextKey(base + '/', 'model'), contextKey(base, 'model'));
@@ -22,13 +26,13 @@ try {
   let cache = rememberContexts({ file, base, models, official, known });
   for (const [id, expected] of [['Vendor/small', 64000], ['Vendor/large', 1000000], ['GPT/gpt-fixture', 1000000], ['vllm/large', 32768]]) {
     const result = applyContext({ context_window: 272000, max_context_window: 872000, auto_compact_token_limit: 258400 }, cache.entries[contextKey(base, id)]);
-    assert.equal(result.context_window, expected); assert.equal(result.max_context_window, expected);
+    assert.equal(result.context_window, Math.min(500000, expected)); assert.equal(result.max_context_window, result.context_window);
     assert.equal(result.auto_compact_token_limit, null);
   }
   assert.deepEqual(official, originalOfficial);
   const stored = fs.readFileSync(file, 'utf8');
-  cache = rememberContexts({ file, base, models: models.map(m => ({ ...m, context_length: 1234, max_model_len: 1234 })), official: [], known: {} });
-  assert.equal(fs.readFileSync(file, 'utf8'), stored, 'Existing capacities must survive refresh, restart and credential rotation');
+  cache = rememberContexts({ file, base, models: models.map(({ id }) => ({ id })), official: [], known: {} });
+  assert.equal(fs.readFileSync(file, 'utf8'), stored, 'Existing capacities survive a catalog that omits metadata');
   assert.equal(cache.entries[contextKey(base, 'Vendor/small')].capacity, 64000);
   rememberContexts({ file, base, models: [...models, { id: 'new', context_length: 131072 }] });
   assert.equal(JSON.parse(fs.readFileSync(file)).entries[contextKey(base, 'new')].capacity, 131072);
@@ -44,10 +48,10 @@ try {
   const defaultCatalog = [{ slug: 'gpt-fixture', context_window: 272000 }];
   cache = rememberContexts({ file, base, models: [{ id: 'GPT/gpt-Fixture' }], official: defaultCatalog, known: gptKnown });
   assert.equal(cache.entries[contextKey(base, 'GPT/gpt-Fixture')].capacity, 1000000);
-  assert.equal(applyContext({ context_window: 272000, effective_context_window_percent: 95 }, cache.entries[contextKey(base, 'GPT/gpt-Fixture')]).context_window * 0.95, 950000);
+  assert.equal(applyContext({ context_window: 272000, effective_context_window_percent: 95 }, cache.entries[contextKey(base, 'GPT/gpt-Fixture')]).context_window * 0.95, 475000);
   assert.equal(applyContext({}, { capacity: 64000 }, { override: 3000000 }).context_window, 3000000);
   assert.equal(applyContext({ context_window: 128000 }, {}).context_window, 262000);
-  assert.equal(applyContext({}, { capacity: 64000 }, { capacity: 800000 }).context_window, 800000);
+  assert.equal(applyContext({}, { capacity: 64000 }, { capacity: 800000 }).context_window, 500000);
   const nativeKey = contextKey(base, 'GPT/gpt-fixture');
   cache.entries[nativeKey] = { capacity: 272000, source: 'native-model-catalog', checkedAt: 'old' };
   fs.writeFileSync(file, JSON.stringify(cache));
@@ -60,5 +64,7 @@ try {
   fs.writeFileSync(file, JSON.stringify(cache));
   cache = rememberContexts({ file, base, models: [{ id: 'GPT/gpt-fixture' }], official: defaultCatalog, known: gptKnown });
   assert.equal(cache.entries[nativeKey].capacity, 128000, 'Do not inflate a real deployment limit');
+  cache = rememberContexts({ file, base, models: [{ id: 'GPT/gpt-fixture', context_window: '256K', max_context_window: '1000K' }] });
+  assert.equal(cache.entries[nativeKey].capacity, 1000000, 'Fresh metadata must correct an older cached capacity');
   console.log(JSON.stringify({ passed: true, fallback: DEFAULT_CONTEXT_WINDOW, checks: ['actual deployment limits', 'one-time persistent capacities', 'new models only', 'separate URL namespaces', 'freely editable windows', 'official metadata unchanged', 'native compaction defaults', 'unreported capacity is not fabricated'] }));
 } finally { fs.rmSync(fixture, { recursive: true, force: true }); }

@@ -63,13 +63,15 @@ async function waitForHealth(base, child) {
   throw new Error('Router startup timed out');
 }
 try {
-  const gatewayPort = await listen(http.createServer(async (req, res) => {
+  const gatewayServer = http.createServer(async (req, res) => {
     if (req.url.endsWith('/models')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ data: [{ id: 'Other/test-model' }] })); return; }
     const body = await readRequestJson(req), response = completed(body);
     records.push({ route: 'gateway', body });
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     res.end('data: ' + JSON.stringify({ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }) + '\n\ndata: ' + JSON.stringify({ type: 'response.completed', response }) + '\n\n');
-  }));
+  });
+  gatewayServer.on('upgrade', (_req, socket) => socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'));
+  const gatewayPort = await listen(gatewayServer);
   const official = http.createServer((req, res) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ models: [model] })); });
   const wss = new WebSocketServer({ server: official });
   wss.on('connection', socket => {

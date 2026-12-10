@@ -15,7 +15,7 @@ import { atomicPrivate } from './settings.mjs';
 import { errorDetails, describeError } from './diagnostics.mjs';
 
 const quotaGuard = /(?<![\w$])([A-Za-z_$][\w$]*)="local"===([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\|\|\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g;
-const quotaAssetRevision = 7;
+const quotaAssetRevision = 8;
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function scopeContextWindow(source, key) {
   if (!source.includes('"tokenUsageInfo"')) return { text: source, count: 0 };
@@ -77,6 +77,26 @@ function scopeComposerSubmission(source, key) {
     const scoped = '(' + list[1] + '.length&&' + gateway + '?' + original +
       '.split(",").filter(reason=>reason!=="reserve-limit"&&reason!=="usage-limit").join(","):' + original + ')';
     changes.push({ offset: start + joined.index + joined[1].length + 1, length: original.length, text: scoped });
+    count++;
+  }
+  // Recent composers read a named subscription selector, then combine it
+  // with other disabled reasons. Scope only that one operand at the join.
+  for (const component of source.matchAll(/activeCollaborationMode:([\w$]+),[^{};]{0,1200}?\bsubmitDisabledReasons:([\w$]+)/g)) {
+    const [, mode, disabled] = component;
+    const start = Math.max(0, component.index - 40000);
+    const before = source.slice(start, component.index);
+    const join = [...before.matchAll(new RegExp(variable + escaped(disabled) + '=(' + identifier + ')\\.join\\(","\\)', 'g'))].at(-1);
+    if (!join) continue;
+    const list = [...before.slice(0, join.index).matchAll(new RegExp(variable + escaped(join[1]) + '=\\[(' + identifier + '(?:,' + identifier + ')*)\\]\\.filter\\(Boolean\\)', 'g'))].at(-1);
+    if (!list) continue;
+    const reasons = list[1].split(',');
+    const selector = [...before.slice(0, list.index).matchAll(new RegExp(variable + '(' + identifier + ')=\\(0,' + identifier + '\\.\\w+\\)\\((' + identifier + ')\\.o,(' + identifier + ')\\)', 'g'))]
+      .findLast(match => reasons.includes(match[1]) && source.includes(match[2] + '=') && new RegExp(escaped(match[2]) + '=' + identifier + '\\("a6kU"\\)').test(source));
+    if (!selector) continue;
+    const gateway = '"local"===' + selector[3] + '&&globalThis[' + JSON.stringify(key) + ']?.models?.has(' + mode + '?.settings?.model)';
+    const native = join[1] + '.join(",")';
+    changes.push({ offset: start + join.index + disabled.length + 1, length: native.length,
+      text: '(' + gateway + '?' + native + '.split(",").filter(reason=>reason!=="reserve-limit"&&reason!=="usage-limit").join(","):' + native + ')' });
     count++;
   }
   for (const hard of source.matchAll(hardReads)) {
@@ -141,6 +161,7 @@ export function scopeNativeQuota(source, key) {
   });
   const fastGuard = /(?<![\w$])([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\?\.authMethod==="chatgpt"\|\|\2\?\.authMethod==="personalAccessToken"\|\|\2\?\.authMethod==="amazonBedrock"/g;
   text = text.replace(fastGuard, (match, output, auth, offset) => {
+    if (text.slice(offset + match.length).match(/^,[\w$]+=[\w$]+\?\.authMethod\?\?null;/)) return match;
     if (!text.slice(offset, offset + 1000).includes('serviceTierAccess:')) return match;
     const before = text.slice(Math.max(0, offset - 200), offset);
     const host = before.match(new RegExp('\\b' + auth + '=\\(0,[A-Za-z_$][\\w$]*\\.[A-Za-z_$][\\w$]*\\)\\(([A-Za-z_$][\\w$]*)\\),$'))?.[1];
@@ -148,6 +169,20 @@ export function scopeNativeQuota(source, key) {
     fastCount++;
     return output + '=(' + match.slice(output.length + 1) + '||("local"===' + host + '&&globalThis[' + JSON.stringify(key) + ']?.models?.size>0))';
   });
+  const currentFastGuard = /(?<![\w$])([\w$]+)=\(0,[\w$]+\.[\w$]+\)\(([\w$]+)\),([\w$]+)=\1\?\.authMethod==="chatgpt"\|\|\1\?\.authMethod==="personalAccessToken"\|\|\1\?\.authMethod==="amazonBedrock",([\w$]+)=\1\?\.authMethod\?\?null;/g;
+  for (const match of [...text.matchAll(currentFastGuard)].reverse()) {
+    const next = text.slice(match.index + match[0].length, match.index + match[0].length + 850);
+    const result = next.match(new RegExp('(?<![\\w$])([\\w$]+)=' + escaped(match[3]) + '&&!([\\w$]+)&&null!=[\\w$]+\\?\\(0,[\\w$]+\\.W6\\)\\([\\w$]+\\):null'));
+    if (!result || !next.includes('serviceTierAccess:')) continue;
+    const native = result[0].slice(result[1].length + 1);
+    const state = 'globalThis[' + JSON.stringify(key) + ']';
+    const gateway = '"local"===' + match[2] + '&&' + state + '?.models?.size>0';
+    const allowed = '{fast:true,ultrafast:true}';
+    const replacement = result[1] + '=(' + gateway + '&&' + state + '.gatewayOnly?' + allowed + ':(' + native + ')??(' + gateway + '?' + allowed + ':null))';
+    const start = match.index + match[0].length + result.index;
+    text = text.slice(0, start) + replacement + text.slice(start + result[0].length);
+    fastCount++;
+  }
   const submission = scopeComposerSubmission(text, key);
   const context = scopeContextWindow(submission.text, key);
   return { text: context.text, count: quotaCount + fastCount + submission.count + context.count, quotaCount, fastCount, submitCount: submission.count, legacySubmitCount: submission.legacyCount, contextCount: context.count };
@@ -209,7 +244,7 @@ export function nativeQuotaAssets(archive, cacheFile = '', includeSource = true)
         const quota = contents.includes('sendBlocked:') && contents.includes('rateLimitWarningThreshold:');
         const fast = contents.includes('serviceTierAccess:') && contents.includes('authMethod==="amazonBedrock"');
         const composer = (contents.includes('submitDisabledReasons:') || contents.includes('submitDisabled:'))
-          && (contents.includes('"reserve-limit"') || contents.includes('n("eLmE")') || contents.includes('selectedModel:'));
+          && (contents.includes('"reserve-limit"') || contents.includes('"eLmE"') || contents.includes('selectedModel:'));
         const context = contents.includes('"tokenUsageInfo"');
         if (!quota && !fast && !composer && !context) continue;
         const source = contents.toString(), adapted = scopeNativeQuota(source, 'quota_probe');
@@ -245,7 +280,7 @@ export function gatewayQuotaModels(catalog, mode = 'mixed') {
   const official = new Set(mode === 'gateway' ? [] : (catalog.official || []).map(model => model.slug));
   return (catalog.gatewayIds || []).filter(model => !official.has(model));
 }
-export function quotaBootstrap(assets, models, key, binding, contextWindows = {}) {
+export function quotaBootstrap(assets, models, key, binding, contextWindows = {}, gatewayOnly = false) {
   const modules = assets.map((asset, index) => {
     const adapted = scopeNativeQuota(asset.source, key);
     const source = adapted.text.replace('export const __rspack_esm_ids=', 'const __rspack_esm_ids=')
@@ -256,14 +291,14 @@ export function quotaBootstrap(assets, models, key, binding, contextWindows = {}
       'import(' + JSON.stringify(asset.url) + ').then(native=>{' +
       'if(ids.some(id=>typeof native.__webpack_modules__?.[id]!=="function")){failed("native_module_changed","Native module IDs no longer match",asset);return}' +
       'for(const id of ids)native.__webpack_modules__[id]=prepared[id];' +
-      'state.installed+=ids.length;state.pending--;notify()' +
+      'state.installed+=ids.length;state.pending--;state.remaining.delete(asset);notify()' +
       '},error=>failed("native_module_import_failed",error,asset)).catch(error=>failed("native_module_install_failed",error,asset))}' +
       '}catch(error){failed("native_module_prepare_failed",error,asset)}}';
   }).join('\n');
   return '(()=>{if(typeof location!=="undefined"&&(location.protocol!=="app:"||location.host!=="-"||self!==top))return;const key=' + JSON.stringify(key) + ';if(globalThis[key])return;' +
-    'const state=globalThis[key]={models:new Set(' + JSON.stringify(models) + '),contextWindows:' + JSON.stringify(contextWindows) + ',pending:' + assets.length + ',installed:0};' +
-    'const notify=(initial=false,failure)=>{const fn=globalThis[' + JSON.stringify(binding) + '];if(typeof fn==="function")fn(JSON.stringify({pending:state.pending,installed:state.installed,failure,initial}))};' +
-    'const failed=(code,error,asset)=>{state.pending--;notify(false,{code,message:String(error),asset})};notify(true);' +
+    'const state=globalThis[key]={models:new Set(' + JSON.stringify(models) + '),gatewayOnly:' + gatewayOnly + ',contextWindows:' + JSON.stringify(contextWindows) + ',pending:' + assets.length + ',remaining:new Set(Array.from({length:' + assets.length + '},(_,i)=>i)),installed:0};' +
+    'const notify=(initial=false,failure)=>{const fn=globalThis[' + JSON.stringify(binding) + '];if(typeof fn==="function")fn(JSON.stringify({pending:state.pending,pendingAssets:[...state.remaining],installed:state.installed,failure,initial}))};' +
+    'const failed=(code,error,asset)=>{state.pending--;state.remaining.delete(asset);notify(false,{code,message:String(error),asset})};notify(true);' +
     modules + '\n})()';
 }
 function nativePipe(child, socket, timeoutMs, disconnected) {
@@ -329,6 +364,7 @@ const featureEffects = {
   fast: '支持快速模式的自定义模型可能不显示小闪电。',
   context: '切换自定义模型后，对话里显示的上下文容量可能未更新。',
 };
+const featureNames = { send: '发送按钮与订阅额度', fast: '快速模式小闪电', context: '上下文容量显示' };
 const failureReasons = {
   ENOENT: '启动器找不到当前客户端的界面资源文件。',
   EACCES: '系统拒绝读取客户端界面资源。',
@@ -376,11 +412,16 @@ function noteUiFailure(status, error, asset, features = asset?.features || []) {
 export function quotaWarningMessage(status) {
   const groups = new Map();
   for (const failure of status.failures || []) {
-    if (!groups.has(failure.reason)) groups.set(failure.reason, new Set());
-    const effects = groups.get(failure.reason);
-    for (const feature of failure.features) if (Object.hasOwn(featureEffects, feature)) effects.add(featureEffects[feature]);
+    if (!groups.has(failure.reason)) groups.set(failure.reason, { features: new Set(), assets: new Set() });
+    const group = groups.get(failure.reason);
+    for (const feature of failure.features) if (Object.hasOwn(featureEffects, feature)) group.features.add(feature);
+    for (const asset of [failure.asset, ...(failure.assets || [])]) if (asset) group.assets.add(asset.split('/').at(-1));
   }
-  const messages = [...groups].map(([reason, effects]) => [...effects, reason].join('\n'));
+  const messages = [...groups].map(([reason, { features, assets }]) => [
+    features.size ? '受影响功能 ' + [...features].map(feature => featureNames[feature]).join('、') : '',
+    reason, ...[...features].map(feature => featureEffects[feature]),
+    assets.size ? '模块文件 ' + [...assets].join('、') : '',
+  ].filter(Boolean).join('\n'));
   const version = status.clientVersion ? '\n当前客户端版本 ' + status.clientVersion + '。' : '';
   return ['ChatGPT 已启动，可以继续使用。' + version, ...messages].join('\n\n');
 }
@@ -411,11 +452,11 @@ function showQuotaWarning(status) {
   next();
 }
 
-async function installQuota({ child, port, models, contexts, cache, archive, assets, timeoutMs, status, report }) {
+async function installQuota({ child, port, models, contexts, cache, archive, assets, timeoutMs, status, report, gatewayOnly }) {
   const disconnected = new AbortController(), { signal } = disconnected;
   const clientExited = () => disconnected.abort(new Error('Native application exited.'));
   child.once('exit', clientExited);
-  let socket, pipe, watcher, refresh;
+  let socket, pipe, watcher, refresh, pendingAssets;
   const deadline = setTimeout(() => {
     const commands = pipe?.pendingMethods() || [];
     const code = port && !pipe ? 'native_endpoint_unavailable' : commands.length ? 'native_command_timeout'
@@ -468,6 +509,7 @@ async function installQuota({ child, port, models, contexts, cache, archive, ass
             noteUiFailure(status, Object.assign(new Error(message), { code: code || 'native_module_failed' }), assets[asset]);
           }
           status.pending = value.pending;
+          if (Array.isArray(value.pendingAssets)) pendingAssets = value.pendingAssets.map(index => assets[index]).filter(Boolean);
           status.installed = Math.max(status.installed, value.installed || 0);
           if (value.pending === 0) {
             if (!status.installed && !status.errors) noteUiFailure(status,
@@ -494,7 +536,7 @@ async function installQuota({ child, port, models, contexts, cache, archive, ass
           // this document, then let the CDP write release its temporary script.
           const fd = fs.openSync(archive, 'r');
           let source;
-          try { source = quotaBootstrap(readAssetSources(fd, assets), ids, key, binding, latestContexts); }
+          try { source = quotaBootstrap(readAssetSources(fd, assets), ids, key, binding, latestContexts, gatewayOnly); }
           finally { fs.closeSync(fd); }
           return pipe.send('Page.addScriptToEvaluateOnNewDocument', { source, runImmediately: true }, id);
         })
@@ -525,7 +567,9 @@ async function installQuota({ child, port, models, contexts, cache, archive, ass
     const exited = child.exitCode !== null || child.signalCode !== null;
     status.pendingCommands = pipe?.pendingMethods();
     if (!exited) {
-      noteUiFailure(status, failure);
+      const affected = pendingAssets?.length ? pendingAssets : assets;
+      noteUiFailure(status, failure, undefined, [...new Set(affected.flatMap(asset => asset.features || []))]);
+      status.failures.at(-1).assets = affected.map(asset => asset.url);
     }
     status.phase = exited ? 'stopped' : 'degraded'; status.ready = false;
     report();
@@ -552,7 +596,10 @@ export async function startQuotaCompatibleClient({ executable, archive, root, ho
   };
   const cache = path.join(root, 'data/cache/catalog-state.json');
   let routeMode = 'mixed';
-  try { routeMode = JSON.parse(fs.readFileSync(path.join(root, 'data/state/route-state.json'), 'utf8')).mode; } catch {}
+  try {
+    const route = JSON.parse(fs.readFileSync(path.join(root, 'data/state/route-state.json'), 'utf8'));
+    routeMode = route.entryMode === 'apionly' ? 'gateway' : route.mode || 'mixed';
+  } catch {}
   const models = () => {
     try { return gatewayQuotaModels(JSON.parse(fs.readFileSync(cache, 'utf8')), routeMode); }
     catch (cause) { throw Object.assign(new Error('Could not read the local custom model catalog.', { cause }), { code: 'native_model_catalog_unavailable' }); }
@@ -568,6 +615,9 @@ export async function startQuotaCompatibleClient({ executable, archive, root, ho
   let assets, port, setupError;
   report();
   try {
+    // Newer desktop packages unpack the renderer into a separate ASAR.
+    const renderer = path.join(path.dirname(archive), 'webview.asar');
+    if (fs.existsSync(renderer)) archive = renderer;
     const candidates = nativeQuotaAssets(archive, path.join(root, 'data/cache/native-ui-index.json'), false);
     const hasGateway = models().length > 0;
     for (const asset of candidates) {
@@ -601,12 +651,12 @@ export async function startQuotaCompatibleClient({ executable, archive, root, ho
   onSpawn?.(child);
   status.pid = child.pid;
   if (!assets) {
-    if (setupError) noteUiFailure(status, setupError);
+    if (setupError) noteUiFailure(status, setupError, undefined, Object.keys(featureNames));
     status.phase = 'degraded';
     report();
   } else {
     status.phase = 'connecting'; report();
-    void installQuota({ child, port, models, contexts, cache, archive, assets, timeoutMs: startupTimeoutMs, status, report });
+    void installQuota({ child, port, models, contexts, cache, archive, assets, timeoutMs: startupTimeoutMs, status, report, gatewayOnly: routeMode === 'gateway' });
   }
   return child;
 }

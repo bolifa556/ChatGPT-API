@@ -45,6 +45,7 @@ const peer = http.createServer(async (req, res) => {
       ...(id === 'qwen-image' ? { supported_complexity_levels: source === 'a' ? ['low', 'high'] : ['low', 'medium'], supported_quality_levels: ['auto', 'low', 'high'] }
         : id === models[0] ? { supported_reasoning_levels: [{ effort: 'low' }, { effort: 'high' }] } : {}) })) })); return;
   }
+  if (req.method !== 'POST') { res.writeHead(405); res.end(); return; }
   const chunks = []; for await (const chunk of req) chunks.push(chunk); const body = JSON.parse(Buffer.concat(chunks));
   records.push({ source, url: req.url, body });
   if (req.url.includes('/images/')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ created: 1, data: [{ b64_json: 'aW5lcnQ=' }] })); return; }

@@ -28,6 +28,7 @@ function response(body) {
 }
 function peer(which) {
   const server = http.createServer(async (req, res) => {
+    if (req.headers.upgrade?.toLowerCase() === 'websocket') { res.writeHead(405); res.end(); return; }
     records.push({ which, path: req.url, headers: req.headers });
     if (req.url.includes('/models')) {
       res.setHeader('content-type', 'application/json');

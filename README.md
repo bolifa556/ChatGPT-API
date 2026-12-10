@@ -9,7 +9,7 @@
 
 **原生界面与快捷键 · 官方 / 混合 / 纯 API 三模式 · 同一对话无缝切模型 · 完整保留生图与本地工具**
 
-[![Version](https://img.shields.io/badge/Release-v3.2.9-blue.svg)](https://github.com/bolifa556/ChatGPT-API/releases/tag/v3.2.9)
+[![Version](https://img.shields.io/badge/Release-v3.2.10-blue.svg)](https://github.com/bolifa556/ChatGPT-API/releases/tag/v3.2.10)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-brightgreen.svg)](#快速开始)
 [![Client Files](https://img.shields.io/badge/Client%20Files-Unmodified-success.svg)](#你的客户端照常保留)
 
@@ -72,10 +72,10 @@
 
 | 平台 | 下载地址 | 安装说明 |
 | :--- | :--- | :--- |
-| **Windows x64** | [ChatGPT-API-Launcher-3.2.9-win-x64.zip](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.9/ChatGPT-API-Launcher-3.2.9-win-x64.zip) | 解压后双击运行 `安装.cmd`，按提示选好目录即可完成安装。 |
-| **macOS (Apple Silicon)** | [ChatGPT-API-Provider-3.2.9-macos-arm64.dmg](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.9/ChatGPT-API-Provider-3.2.9-macos-arm64.dmg) | 打开 DMG，把需要的启动入口和控制台 App 拖进“应用程序”。首次打开若遇系统弹窗拦截，请按 [macOS 说明](docs/macos-dmg-readme.md) 放行。 |
-| **Linux x64** | [ChatGPT-API-Provider-3.2.9-linux-x64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.9/ChatGPT-API-Provider-3.2.9-linux-x64.tar.gz) | 解压后，在桌面用户权限下运行 `./install.sh`。（详见 [Linux 说明](docs/linux-readme.md)） |
-| **Linux ARM64** | [ChatGPT-API-Provider-3.2.9-linux-arm64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.9/ChatGPT-API-Provider-3.2.9-linux-arm64.tar.gz) | 解压后同样直接运行 `./install.sh` 即可。 |
+| **Windows x64** | [ChatGPT-API-Launcher-3.2.10-win-x64.zip](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.10/ChatGPT-API-Launcher-3.2.10-win-x64.zip) | 解压后双击运行 `安装.cmd`，按提示选好目录即可完成安装。 |
+| **macOS (Apple Silicon)** | [ChatGPT-API-Provider-3.2.10-macos-arm64.dmg](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.10/ChatGPT-API-Provider-3.2.10-macos-arm64.dmg) | 打开 DMG，把需要的启动入口和控制台 App 拖进“应用程序”。首次打开若遇系统弹窗拦截，请按 [macOS 说明](docs/macos-dmg-readme.md) 放行。 |
+| **Linux x64** | [ChatGPT-API-Provider-3.2.10-linux-x64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.10/ChatGPT-API-Provider-3.2.10-linux-x64.tar.gz) | 解压后，在桌面用户权限下运行 `./install.sh`。（详见 [Linux 说明](docs/linux-readme.md)） |
+| **Linux ARM64** | [ChatGPT-API-Provider-3.2.10-linux-arm64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.2.10/ChatGPT-API-Provider-3.2.10-linux-arm64.tar.gz) | 解压后同样直接运行 `./install.sh` 即可。 |
 
 ### 2. 填写自己的 API
 
@@ -150,7 +150,7 @@ Windows 和 macOS 安装好后会有三个不同的启动入口。**注意：每
 - **打理 API 渠道**：添加、修改多达 32 个 API 来源的名称、地址与 Key，随时一键启用或停用某个渠道。
 - **拉取模型目录**：保存 API 来源后自动获取模型，也可以手动刷新，查看各渠道当前提供的模型。
 - **设置画图参数**：指定默认生图模型，并调节它支持的画质与思考强度（若接口未返回相关能力信息，界面会如实标注“无法检测”）。
-- **按模型调整上下文和思考强度**：每个模型分别显示已知容量、当前配置和可用思考档位，点击数值即可修改。容量无法确认时，已知容量与当前配置均设为 262K。当前配置由你决定，可以高于已知容量。右侧箭头显示客户端扣除预留空间后的数值，通常为配置的 95%。
+- **按模型调整上下文和思考强度**：每个模型分别显示已知容量、当前配置和可用思考档位，点击数值即可修改。默认按已知容量配置，最高 500K。无法确认容量时默认 262K。手动配置可以高于已知容量，右侧显示客户端扣除预留空间后的数值，通常为配置的 95%。
 - **Key 掩码防窥**：保存后的 API Key 默认以密码圆点遮挡，需要核对时点一下旁边的小眼睛图标就能查看明文。
 
 ### 贴心的本地缓存与自动退出

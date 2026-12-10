@@ -2,27 +2,33 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 export const DEFAULT_CONTEXT_WINDOW = 262000;
+export const MAX_DEFAULT_CONTEXT_WINDOW = 500000;
 export const contextFields = ['context_window', 'max_context_window', 'context_length', 'max_model_len',
-  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'limits', 'model_info', 'top_provider'];
+  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'limits', 'model_info', 'architecture', 'top_provider'];
 export function tokenCount(value) {
   if (typeof value === 'string') {
     const match = value.trim().replaceAll(',', '').match(/^(\d+(?:\.\d+)?)\s*([kKmM]?)$/);
     if (!match) return null;
-    value = Number(match[1]) * ({ k: 1000, m: 1000000 }[match[2].toLowerCase()] || 1);
+    const exponent = { k: 3, m: 6 }[match[2].toLowerCase()] ?? 0;
+    value = Number(match[1] + 'e' + exponent);
   }
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 export function reportedCapacity(model) {
   const objects = [model, model?.limits, model?.model_info, model?.architecture, model?.top_provider];
-  // A deployment's configured limit takes precedence over the architecture's capacity.
-  const deployed = tokenCount(model?.max_model_len);
+  // Catalogs can publish the deployment limit alongside the model description.
+  const deployed = tokenCount(model?.max_model_len) || tokenCount(model?.limits?.max_model_len) ||
+    tokenCount(model?.model_info?.max_model_len);
   if (deployed) return deployed;
+  const maxWindow = objects.map(object => tokenCount(object?.max_context_window)).find(Boolean);
+  const contextLength = objects.map(object => tokenCount(object?.context_length)).find(Boolean);
+  const defaultWindow = objects.map(object => tokenCount(object?.context_window)).find(Boolean);
+  const window = maxWindow || contextLength || defaultWindow;
   for (const object of objects) {
-    const limits = ['context_window', 'context_length', 'max_context_window', 'max_sequence_length',
-      'max_input_tokens', 'max_input_length'].map(key => tokenCount(object?.[key])).filter(Boolean);
-    if (limits.length) return Math.min(...limits);
+    const limits = ['max_sequence_length', 'max_input_tokens', 'max_input_length'].map(key => tokenCount(object?.[key])).filter(Boolean);
+    if (limits.length) return Math.min(...limits, window ?? Infinity);
   }
-  return null;
+  return window || null;
 }
 export function contextKey(base, id) {
   const url = new URL(base);
@@ -49,9 +55,9 @@ export function rememberContexts({ file, base, models, official = [], known = {}
     // Correct only that inferred record from local specifications; upstream limits remain authoritative.
     const inferredDefault = previous?.source === 'native-model-catalog' && documented?.capacity > previous.capacity;
     const fallback = ['unreported', 'probe-fallback', 'default-context-window'].includes(previous?.source);
-    if (previous && tokenCount(previous.capacity) && !inferredDefault && !fallback) continue;
     let found, capacity = reportedCapacity(model);
     if (capacity) found = { capacity, source: 'gateway-model-metadata' };
+    if (!found && previous && tokenCount(previous.capacity) && !inferredDefault && !fallback) continue;
     if (!found && documented?.capacity) found = documented;
     const leaf = model.id.split('/').at(-1);
     if (!found && (/^gpt(?:-|\d)/i.test(leaf) || /^gpt\//i.test(model.id))) {
@@ -59,8 +65,10 @@ export function rememberContexts({ file, base, models, official = [], known = {}
       capacity = tokenCount(native?.max_context_window);
       if (capacity) found = { capacity, source: 'native-model-catalog-max' };
     }
-    if (!found && previous?.source === 'default-context-window') continue;
-    cache.entries[key] = { ...previous, ...(found || { capacity: DEFAULT_CONTEXT_WINDOW, source: 'default-context-window' }) };
+    const next = found || { capacity: DEFAULT_CONTEXT_WINDOW, source: 'default-context-window' };
+    if (Object.entries(next).every(([field, value]) => previous?.[field] === value)) continue;
+    const { aliasOf, ...savedFields } = previous || {};
+    cache.entries[key] = { ...savedFields, ...next };
     changed = true;
   }
   if (changed) {
@@ -75,7 +83,8 @@ export function rememberContexts({ file, base, models, official = [], known = {}
   return cache;
 }
 export function applyContext(model, record, { override, capacity } = {}) {
-  const limit = tokenCount(override) || tokenCount(capacity) || tokenCount(record?.capacity) || DEFAULT_CONTEXT_WINDOW;
+  const known = tokenCount(capacity) || tokenCount(record?.capacity) || DEFAULT_CONTEXT_WINDOW;
+  const limit = tokenCount(override) || Math.min(known, MAX_DEFAULT_CONTEXT_WINDOW);
   model.context_window = limit;
   model.max_context_window = limit;
   // Let the native client derive its compaction threshold from this model's window.

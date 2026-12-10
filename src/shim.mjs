@@ -273,9 +273,8 @@ function turnStateEvent(responseId, state, streamId) {
     ...(streamId == null ? {} : { stream_id: streamId }) };
 }
 const websocketEligible = (gateway, payload) => gateway.metadata.supports_websockets !== false &&
-  isGptModel(gateway.model) && !usesChat(payload, gateway.metadata) &&
-  (gateway.profile.id !== 'default' || transport !== 'ssh') &&
-  (wantsNativeLite(payload) || gateway.metadata.supports_websockets === true);
+  !usesChat(payload, gateway.metadata) &&
+  (gateway.profile.id !== 'default' || transport !== 'ssh');
 const liteHttpEligible = (gateway, payload, incoming) => isGptModel(gateway.model) && !usesChat(payload, gateway.metadata) &&
   (incoming[NATIVE_RESPONSES_HEADER] === 'true' || wantsNativeLite(payload) &&
     (gateway.metadata.use_responses_lite === true || gateway.metadata.capabilities?.responses_lite === true || gateway.metadata._nativeProxy));
@@ -283,16 +282,19 @@ const liteHttpEligible = (gateway, payload, incoming) => isGptModel(gateway.mode
 const responseFinished = type => type === 'response.completed' || type === 'response.incomplete';
 const responseTerminal = type => responseFinished(type) || type === 'response.failed' || type === 'error';
 
-const missingPreviousResponse = error => error?.code === 'previous_response_not_found' ||
+const unsupportedPersistedContext = error => error?.code === 'unsupported_persisted_item_context';
+const missingPreviousResponse = error => error?.code === 'previous_response_not_found' || unsupportedPersistedContext(error) ||
   error?.param === 'previous_response_id' && /invalid|missing|not found|expired/i.test(error.message || '');
 const mentionsConfiguration = error => /\bconfiguration_update\b/i.test(String(error?.param || '') + ' ' + String(error?.message || ''));
+
+const unsupportedWebsocket = error => /^(?:unsupported_endpoint|endpoint_not_found|unsupported_api|not_implemented|method_not_allowed|unsupported_event)$/.test(String(error?.code || error?.type || ''));
 
 function nativeValidationFailure(status, error, websocket = false) {
   if (![400, 404, 405, 422, 501].includes(Number(status)) && status != null) return false;
   const code = String(error?.code || error?.type || '');
   const message = String(error?.message || '');
   if (error?.param === 'model' || /model_not_found|unknown_model|auth|permission|quota|rate_limit/i.test(code)) return false;
-  if (websocket && /^(?:unsupported_endpoint|endpoint_not_found|unsupported_api|not_implemented|method_not_allowed|unsupported_event)$/.test(code)) return true;
+  if (websocket && unsupportedWebsocket(error)) return true;
   if (!/unsupported|invalid|unknown|unrecognized|not_implemented/i.test(code + ' ' + message)) return false;
   return mentionsConfiguration(error) || /additional_tools|responses.lite|parallel_tool_calls/i.test(String(error?.param || '') + ' ' + message) ||
     (websocket && /previous_response_id|response\.create|websocket/i.test(String(error?.param || '') + ' ' + message));
@@ -948,7 +950,7 @@ if (process.argv.includes('--prepare')) {
         const lane = laneOf(event), existing = gatewaySockets.get(lane);
         if (existing && existing.key !== key) closeGatewaySocket(lane);
         const sourceKey = sources.sourceKey(gateway.profile);
-        if (sources.httpOnly.has(key) || sources.wsUpgradeUnavailable.has(sourceKey) || !websocketEligible(gateway, event)) return null;
+        if (sources.websocketUnavailable(key) || sources.websocketUnavailable(sourceKey) || !websocketEligible(gateway, event)) return null;
         if (existing?.key === key && existing.socket.readyState < WebSocket.CLOSING) return existing;
         const headers = headersFor(requestHeaders(key), 'gateway', gateway.profile);
         const socket = new WebSocket(gateway.base.replace(/^http/, 'ws') + '/responses' + url.search, { headers, handshakeTimeout: 1500, maxPayload: MAX_REQUEST_BYTES });
@@ -968,8 +970,8 @@ if (process.argv.includes('--prepare')) {
           });
           socket.once('unexpected-response', (request, response) => {
             response.resume();
-            if (gatewaySockets.get(lane) === entry && [404, 405, 501].includes(response.statusCode))
-              sources.wsUpgradeUnavailable.add(sourceKey);
+            if (gatewaySockets.get(lane) === entry && [404, 405, 426, 501].includes(response.statusCode))
+              sources.rememberWebsocketUnavailable(sourceKey);
             unavailable();
             socket.terminate();
           });
@@ -996,19 +998,26 @@ if (process.argv.includes('--prepare')) {
       async function gatewayNativeResponse(binding, event, previous, context, gateway, pending, raw) {
         const { socket, key } = binding;
         if (!await binding.ready || socket.readyState !== WebSocket.OPEN || pending.controller.signal.aborted) return false;
-        const continuation = previous?.connection === socket && previous.lane === pending.lane &&
+        const nativeHistory = isGptModel(gateway.model);
+        // Non-GPT adapters may need earlier tool definitions to translate later turns.
+        const continuation = nativeHistory && previous?.connection === socket && previous.lane === pending.lane &&
           binding.latestResponseId === event.previous_response_id;
         if (!continuation && !pending.complete) return false;
         const replay = event.previous_response_id && !continuation;
-        let wire = replay ? { ...context, input: gatewayHistory.materialize(context.input) } : event.model ? event : { ...event, model: context.model };
-        if (replay) delete wire.previous_response_id;
+        let wire = !nativeHistory || replay ? { ...context, input: gatewayHistory.materialize(context.input) } : event.model ? event : { ...event, model: context.model };
+        if (!nativeHistory || replay) delete wire.previous_response_id;
+        // Some native Responses gateways accept string shorthand only on HTTP.
+        if (typeof wire.input === 'string') wire = { ...wire, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: wire.input }] }] };
         wire = await gatewayImageReferences(gatewayRequest(wire, gateway), requestHeaders(key), pending.controller.signal);
-        wire = historyForTarget(wire, 'gateway', { nativeTools: true }).payload;
+        const adapted = prepareRequest(wire, 'gateway', url.pathname, gateway.metadata, false, gateway, { nativeTools: true });
+        if (adapted.chat) return false;
+        wire = adapted.payload;
+        const adapterEvents = adapted.adapter ? new NonGptEvents(adapted.adapter) : null;
         pending.controller.signal.throwIfAborted();
         const received = on(socket, 'message', { signal: pending.controller.signal, close: ['close'], highWaterMark: 8, lowWaterMark: 2 });
         pending.native = socket;
         const images = new ResponseImages(codexHome), phases = new ResponsePhases();
-        let accepted = false, terminal, nativeMetadata, retryFull = false;
+        let accepted = false, terminal, nativeMetadata, retryFull = false, replaceSocket = false;
         try {
           const requestText = wire === event ? raw : JSON.stringify(wire);
           if (debug) log('gateway native WS request ' + JSON.stringify({ model: context.model, bytes: Buffer.byteLength(requestText), incremental: continuation }));
@@ -1020,10 +1029,12 @@ if (process.argv.includes('--prepare')) {
               if (continuation && pending.complete && missingPreviousResponse(error)) {
                 binding.latestResponseId = null;
                 retryFull = true;
+                // This rejection can be followed immediately by a socket close.
+                replaceSocket = unsupportedPersistedContext(error);
                 break;
               }
-              if (pending.complete && nativeValidationFailure(incoming.status, error, true)) {
-                sources.httpOnly.add(key);
+              if (pending.complete && !unsupportedPersistedContext(error) && nativeValidationFailure(incoming.status, error, true)) {
+                if (unsupportedWebsocket(error)) sources.rememberWebsocketUnavailable(key);
                 socket.terminate();
                 return false;
               }
@@ -1031,7 +1042,8 @@ if (process.argv.includes('--prepare')) {
             accepted ||= typeof incoming.type === 'string' && incoming.type.startsWith('response.') && incoming.type !== 'response.metadata';
             if (incoming.type === 'response.interrupt.accepted') pending.interrupted = true;
             if (hasTurnState(incoming)) binding.handshakeState = null;
-            for (const event of phases.convert(incoming)) for (const item of images.convert(event)) {
+            const converted = adapterEvents ? adapterEvents.convert(incoming) : [incoming];
+            for (const frame of converted) for (const event of phases.convert(frame)) for (const item of images.convert(event)) {
               let response = clientEvent(item, context.model, gateway);
               if (context.stream_id != null && response.stream_id !== context.stream_id) response = { ...response, stream_id: context.stream_id };
               pending.output.observe(response);
@@ -1059,7 +1071,14 @@ if (process.argv.includes('--prepare')) {
           await received.return();
           if (socket.isPaused && socket.readyState === WebSocket.OPEN) socket.resume();
         }
-        if (retryFull) return gatewayNativeResponse(binding, event, null, context, gateway, pending, raw);
+        if (retryFull) {
+          if (replaceSocket) {
+            closeGatewaySocket(pending.lane);
+            binding = pending.binding = gatewaySocket(gateway, event, key);
+            if (!binding) return false;
+          }
+          return gatewayNativeResponse(binding, event, null, context, gateway, pending, raw);
+        }
         if (!terminal) throw Object.assign(new Error('Gateway WebSocket ended before a terminal response.'), { code: 'incomplete_upstream_response' });
         if (active.get(pending.lane) === pending) active.delete(pending.lane);
         if (nativeMetadata) await send(nativeMetadata, true);

@@ -66,6 +66,7 @@ try {
   const officialBase=await listen(official);
   const gatewayBase=await listen(http.createServer(async(req,res)=>{
     if(req.url==='/v1/models')return respond(res,{data:models.map(id=>({id}))});
+    if(req.method!=='POST'){res.writeHead(405);res.end();return;}
     const body=await readRequestJson(req);records.push({target:'gateway',body});
     const chat=req.url.includes('/chat/completions');
     if(!body.stream)return respond(res,chat?{id:'chat_fixture',choices:[{message:{role:'assistant',content:'ok'},finish_reason:'stop'}]}:{id:'resp_fixture',output:[]});

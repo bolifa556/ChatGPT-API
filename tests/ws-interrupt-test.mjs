@@ -53,7 +53,7 @@ function responseEvents(body, emit) {
 
 const peer = http.createServer(async (req, res) => {
   try {
-    if (req.url.includes('/models')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(req.url.startsWith('/official') ? { models: [native] } : { data: models.map(id => ({ id })) })); return; }
+    if (req.url.includes('/models')) { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(req.url.startsWith('/official') ? { models: [native] } : { data: models.map(id => ({ id, supports_websockets: false })) })); return; }
     const body = await readRequestJson(req), record = { body, closed: false }; records.push(record);
     res.on('close', () => { record.closed = true; });
     res.writeHead(200, { 'content-type': 'text/event-stream' });

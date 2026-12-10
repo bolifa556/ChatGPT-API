@@ -33,16 +33,18 @@ const runtimePartialArchive = writeArchive('runtime-partial.asar', { 'quota.js':
 const cases = { ready: 'ready', notified: 'ready', 'script-error': 'native_command_failed', 'module-error': 'native_module_import_failed',
   'partial-module-error': 'native_module_changed', 'updated-module-format': 'native_module_format',
   pending: 'native_module_load_timeout', unstarted: 'native_bootstrap_not_started', 'foreign-page': 'native_page_not_attached',
-  unresponsive: 'native_command_timeout', exit: 'exit', 'missing-archive': 'ENOENT', 'updated-renderer': 'native_ui_unsupported' };
+  unresponsive: 'native_command_timeout', exit: 'exit', 'missing-archive': 'ENOENT', 'updated-renderer': 'native_ui_unsupported',
+  'split-renderer': 'ready' };
 try {
   for (const [scenario, expected] of Object.entries(cases)) {
     let child, debugArgs, finish;
     const status = new Promise(resolve => { finish = resolve; });
     const statuses = [], warnings = [];
     try {
+      if (scenario === 'split-renderer') writeArchive('webview.asar', { 'quota.js': source });
       const client = await startQuotaCompatibleClient({ executable: 'unused-fixture',
         archive: { 'missing-archive': archive + '.missing', 'updated-renderer': updatedArchive,
-          'updated-module-format': partialArchive, 'partial-module-error': runtimePartialArchive }[scenario] || archive,
+          'updated-module-format': partialArchive, 'partial-module-error': runtimePartialArchive, 'split-renderer': updatedArchive }[scenario] || archive,
         root, home: root, startupTimeoutMs: 1500,
         onStatus: value => {
           statuses.push(structuredClone(value));
@@ -53,7 +55,7 @@ try {
           debugArgs = args;
           const port = args.find(value => value.startsWith('--remote-debugging-port='))?.split('=')[1];
           child = port
-            ? spawn(process.execPath, [fileURLToPath(new URL('./fixtures/native-debugger.mjs', import.meta.url)), port, scenario], { windowsHide: true, stdio: 'ignore' })
+            ? spawn(process.execPath, [fileURLToPath(new URL('./fixtures/native-debugger.mjs', import.meta.url)), port, scenario === 'split-renderer' ? 'ready' : scenario], { windowsHide: true, stdio: 'ignore' })
             : spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { windowsHide: true, stdio: 'ignore' });
           await once(child, 'spawn'); return child;
         } });
@@ -87,6 +89,10 @@ try {
         }
         if (['missing-archive', 'updated-renderer'].includes(scenario)) assert.deepEqual(debugArgs, []);
         if (scenario === 'module-error') assert.equal(final.failedAsset, 'app://-/assets/quota.js');
+        if (scenario === 'pending') {
+          assert.match(warning, /quota\.js/);
+          assert.match(warning, /发送按钮/);
+        }
         if (scenario === 'partial-module-error') {
           assert.equal(final.errors, 2);
           assert.deepEqual(final.failures.map(failure => [failure.code, failure.asset, failure.features]), [

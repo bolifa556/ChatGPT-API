@@ -23,8 +23,12 @@ export class GatewaySources {
     this.saved = readJson(this.file) || { version: 1, sources: [] };
     this.models = []; this.sources = [];
     this.protocols = new WeakMap();
-    this.wsUpgradeUnavailable = new Set();
-    this.httpOnly = new Set();
+    this.wsCompatibilityFile = path.join(root, 'data/cache/websocket-compatibility.json');
+    this.wsUnavailable = new Map();
+    const savedCompatibility = readJson(this.wsCompatibilityFile);
+    for (const [key, expires] of Object.entries(savedCompatibility?.unavailable || {})) {
+      if (/^[a-f0-9]{64}$/.test(key) && Number.isFinite(expires) && expires > Date.now()) this.wsUnavailable.set(key, expires);
+    }
     this.standardResponsesOnly = new Set();
   }
   profiles() {
@@ -51,6 +55,18 @@ export class GatewaySources {
   }
   sourceKey(profile) { return profile.id + '\n' + this.identity(profile); }
   transportKey({ profile, model }) { return this.sourceKey(profile) + '\n' + model; }
+  websocketUnavailable(key) {
+    const id = crypto.createHash('sha256').update(key).digest('hex');
+    return (this.wsUnavailable.get(id) || 0) > Date.now();
+  }
+  rememberWebsocketUnavailable(key) {
+    const id = crypto.createHash('sha256').update(key).digest('hex');
+    if (this.websocketUnavailable(key)) return;
+    const now = Date.now();
+    const records = [...this.wsUnavailable].filter(([, expires]) => expires > now).slice(-511);
+    this.wsUnavailable = new Map([...records, [id, now + TTL]]);
+    try { atomicPrivate(this.wsCompatibilityFile, { unavailable: Object.fromEntries(this.wsUnavailable) }); } catch {}
+  }
   rememberChat({ profile, model }) {
     if (!this.protocols.has(profile)) this.protocols.set(profile, new Map());
     this.protocols.get(profile).set(model, 'chat');

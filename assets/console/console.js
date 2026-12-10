@@ -229,16 +229,27 @@ function capabilityFor(model, field) {
 function editable(model, field, content, className = '') {
   return '<button type="button" class="model-value ' + className + '" data-edit="' + field + '" data-key="' + escape(model.overrideKey) + '" aria-label="' + escape('修改 ' + model.name + ' ' + ({ context: '当前配置', capacity: '已知容量', reasoning: '思考档位', complexity: '图片思考档位', quality: '画质档位' })[field]) + '" title="点击修改">' + escape(content) + '</button>';
 }
+function configuredWindow(model, capacity) {
+  return draft.contextOverrides[model.overrideKey] || Math.min(capacity, model.maxDefaultContextWindow);
+}
+function parseContextK(value) {
+  const text = value.trim().replace(/k$/i, '').replaceAll(',', '').trim();
+  if (!/^\d+(?:\.\d{1,3})?$/.test(text)) return null;
+  const tokens = Math.round(Number(text) * 1000);
+  return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
+}
 function editModel(button, model) {
   const field = button.dataset.edit, numeric = ['context', 'capacity'].includes(field);
   const input = document.createElement('input');
   input.type = 'text'; input.className = 'model-editor' + (numeric ? ' numeric' : '');
   input.setAttribute('aria-label', button.getAttribute('aria-label'));
   input.autocomplete = 'off'; input.spellcheck = false;
+  let initial;
   if (numeric) {
-    const value = field === 'context' ? draft.contextOverrides[model.overrideKey] || draft.modelCapacities?.[model.overrideKey] || model.capacity || model.limit
-      : draft.modelCapacities?.[model.overrideKey] || model.capacity;
-    input.inputMode = 'decimal'; input.value = value == null ? '' : String(value / 1000);
+    const capacity = draft.modelCapacities?.[model.overrideKey] || model.capacity;
+    initial = field === 'context' ? configuredWindow(model, capacity) : capacity;
+    input.inputMode = 'decimal'; input.value = initial == null ? '' : String(initial / 1000);
+    if (field === 'context') input.placeholder = '留空恢复默认';
   } else input.value = (capabilityFor(model, field)?.levels || []).join(' / ');
   button.replaceWith(input); input.focus(); input.select();
   let cancelled = false;
@@ -248,18 +259,24 @@ function editModel(button, model) {
   };
   input.oninput = () => {
     if (field !== 'context') return;
-    const value = Number(input.value.replace(/k$/i, '').replaceAll(',', '')) * 1000;
-    if (Number.isSafeInteger(value) && value > 0) input.closest('tr').querySelector('[data-effective]').textContent = contextText(Math.floor(value * (model.effectivePercent ?? 95) / 100));
+    const value = parseContextK(input.value);
+    if (value !== null) input.closest('tr').querySelector('[data-effective]').textContent = contextText(Math.floor(value * (model.effectivePercent ?? 95) / 100));
   };
   input.onblur = () => {
     if (!cancelled) {
       const key = model.overrideKey;
       if (numeric) {
-        const value = Number(input.value.replace(/k$/i, '').replaceAll(',', '')) * 1000;
-        if (Number.isSafeInteger(value) && value > 0) {
+        const value = parseContextK(input.value);
+        if (field === 'context' && !input.value.trim()) {
+          if (Object.hasOwn(draft.contextOverrides, key)) {
+            delete draft.contextOverrides[key];
+            changed();
+          }
+        } else if (value === null) toast('请填写有效的 K 数值。');
+        else if (value !== initial) {
           const target = field === 'context' ? draft.contextOverrides : draft.modelCapacities ||= {};
           target[key] = value; changed();
-        } else toast('请填写有效的 K 数值。');
+        }
       } else {
         const levels = [...new Set(input.value.trim().split(/[\s,/|]+/).filter(Boolean))];
         if (levels.length && levels.length <= 32 && levels.every(level => /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(level))) {
@@ -293,7 +310,7 @@ function renderModels() {
   $('#filtered-count').textContent = models.length + ' 个模型'; $('#models-empty').hidden = models.length > 0;
   $('#model-rows').innerHTML = models.map(model => {
     const capacity = draft.modelCapacities?.[model.overrideKey] || model.capacity;
-    const actual = draft.contextOverrides[model.overrideKey] || capacity || model.limit;
+    const actual = configuredWindow(model, capacity);
     const providerName = draft.providers.find(provider => provider.id === model.providerId)?.name || model.providerName;
     if (model.kind === 'image') {
       const selected = defaultImage?.providerId === model.providerId && defaultImage.modelId === model.name;

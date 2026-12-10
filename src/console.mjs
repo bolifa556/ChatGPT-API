@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GatewaySources } from './gateway-sources.mjs';
 import { readEnvFile, readSettings, publicSettings, saveSettings, settingsRevision, atomicPrivate, overrideKey, redact } from './settings.mjs';
-import { rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
+import { rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
 import { imageOnlyModel, imageCapabilities, automaticImageCandidates } from './image-compat.mjs';
 import { modelStrengths } from './model-strength.mjs';
 import { probeModels } from './model-probe.mjs';
@@ -97,10 +97,13 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
       const image = imageCapabilities(configuredImage ? { ...model, type: 'image' } : model);
       const key = overrideKey(profile.id, model._upstreamId);
       const capacity = settings.modelCapacities[key] || record?.capacity || DEFAULT_CONTEXT_WINDOW;
-      const resolved = applyContext({ ...template }, record, { override: settings.contextOverrides[key], capacity: settings.modelCapacities[key] });
+      const leaf = model._upstreamId.split('/').at(-1).toLowerCase();
+      const native = official.find(item => item.slug?.toLowerCase() === leaf);
+      const resolved = applyContext({ ...(native || template) }, record, { override: settings.contextOverrides[key], capacity: settings.modelCapacities[key] });
       return { id: model.id, name: model._upstreamId, providerId: profile.id, providerName: profile.name, overrideKey: key, kind: image.known ? 'image' : 'chat',
         image, strengths: modelStrengths(model, official, record?.strengths, settings.strengthOverrides[key]),
         capacity, capacitySource: settings.modelCapacities[key] ? 'manual' : record?.source || 'unreported', limit: resolved.context_window,
+        maxDefaultContextWindow: MAX_DEFAULT_CONTEXT_WINDOW,
         effectivePercent: resolved.effective_context_window_percent ?? 95,
         effective: Math.floor(resolved.context_window * (resolved.effective_context_window_percent ?? 95) / 100) };
     });

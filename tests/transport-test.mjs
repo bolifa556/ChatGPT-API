@@ -123,7 +123,8 @@ try {
   });
   const gateway = makeHttp('gateway'), gatewayWss = new WebSocketServer({ noServer: true });
   gateway.on('upgrade', (req, socket, head) => {
-    if (req.headers['x-test-native-ws'] !== '1') { socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'); return; }
+    // The shared fixture uses HTTP for these connections, without declaring the source HTTP-only.
+    if (req.headers['x-test-native-ws'] !== '1') { socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return; }
     if (req.headers['x-test-temporary-ws'] && ++temporaryUpgradeAttempts === 1) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return;
     }
@@ -141,6 +142,12 @@ try {
         }
         if (body.expirePrevious && body.previous_response_id) {
           send({ type: 'error', status: 409, error: { code: 'previous_response_not_found' } });
+          return;
+        }
+        if (body.rejectPersistedContext && body.previous_response_id) {
+          send({ type: 'error', status: 400, error: { code: 'unsupported_persisted_item_context',
+            param: 'previous_response_id', message: 'Persisted response contains hosted-tool, compaction, or unverifiable hidden reasoning state that Rustponses cannot replay.' } });
+          ws.close(1000);
           return;
         }
         if (body.rejectToolResult) { send(toolContinuationError); return; }
@@ -315,6 +322,16 @@ try {
   }
   checks.push('Real upstream turn metadata takes precedence over handshake state, and switches without a previous ID do not forward foreign state');
   {
+    const ws = await connect({ 'x-test-native-ws': '1' });
+    const input = 'Original string input';
+    const reply = await turn(ws, { model: 'GPT/gpt-6-sol', service_tier: 'ultrafast', input });
+    assert.equal(reply.type, 'response.completed');
+    assert.equal(records.at(-1).transport, 'ws');
+    assert.equal(records.at(-1).body.service_tier, 'ultrafast');
+    assert.deepEqual(records.at(-1).body.input, [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: input }] }]);
+    ws.close();
+  }
+  {
     const ws = await connect({ 'x-test-native-ws': '1', authorization: 'Bearer mock-official', 'chatgpt-account-id': 'official-account' });
     const model = 'GPT/gpt-6-sol', metadata = { [WS_LITE_FIELD]: 'true' };
     const prefix = [{ type: 'additional_tools', role: 'developer', id: 'at_fixture', tools: [] }, { role: 'user', content: 'original context' }];
@@ -346,13 +363,29 @@ try {
     assert.equal(recovery.previous, undefined);
     assert.equal(recovery.socketId, one.socketId);
     assert(recovery.body.input.some(item => item.content === 'original context'));
+    const beforePersistedRejection = records.length;
+    const marker = { role: 'user', content: 'Recover rejected persisted context' };
+    const restored = await turn(ws, { model, client_metadata: metadata, previous_response_id: recovered.response.id,
+      service_tier: 'ultrafast', rejectPersistedContext: true, input: [marker] });
+    const [persistedRejection, replay] = records.slice(beforePersistedRejection);
+    assert.equal(records.length, beforePersistedRejection + 2);
+    assert.equal(persistedRejection.previous, recovered.response.id);
+    assert.equal(replay.transport, 'ws');
+    assert.notEqual(replay.socketId, persistedRejection.socketId);
+    assert.equal(replay.previous, undefined);
+    assert.equal(replay.body.service_tier, 'ultrafast');
+    assert.deepEqual(replay.body.input.slice(0, prefix.length), prefix);
+    assert.deepEqual(replay.body.input.filter(item => item.content === marker.content), [marker]);
+    checks.push('Rejected persisted context replays once with full history and the selected tier on a fresh WebSocket');
     const done = events(ws);
-    ws.send(JSON.stringify({ type: 'response.create', model, client_metadata: metadata, previous_response_id: recovered.response.id, waitForInterrupt: true, input: [] }));
+    ws.send(JSON.stringify({ type: 'response.create', model, client_metadata: metadata, previous_response_id: restored.response.id, waitForInterrupt: true, input: [] }));
     const [created] = await once(ws, 'message');
     ws.send(JSON.stringify({ type: 'response.interrupt', mode: 'discard_partial_items', response_id: JSON.parse(created).response.id }));
     const interrupted = (await done)[0];
     assert.equal(interrupted.response.status, 'cancelled');
     assert.equal(records.at(-1).body.type, 'response.interrupt');
+    assert.equal(records.at(-2).previous, restored.response.id);
+    assert.equal(records.at(-2).socketId, replay.socketId);
     const next = events(ws);
     ws.send(JSON.stringify({ type: 'response.create', model, client_metadata: metadata, failAfterStart: true, input: [] }));
     assert.equal((await next)[0].type, 'error');
