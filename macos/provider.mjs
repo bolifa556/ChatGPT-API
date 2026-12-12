@@ -127,7 +127,7 @@ function routerSettings(ctx, selection) {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid local router port.');
   return { BASE_URL: '', API_KEY: '', SHIM_PORT: port };
 }
-async function prepare(ctx, settings, selection) {
+async function prepare(ctx, settings, selection, useCache) {
   atomic(statePath(ctx, 'route-state'), { version: 2, ...selection });
   let envPath = path.join(ctx.data, '.env');
   if (selection.entryMode === 'official') {
@@ -137,12 +137,12 @@ async function prepare(ctx, settings, selection) {
   }
   const env = { ...process.env, CHATGPT_API_ROOT: ctx.root, CODEX_HOME: ctx.home, CHATGPT_API_ENV_PATH: envPath, CHATGPT_SHIM_PORT: String(settings.SHIM_PORT) };
   delete env.CHATGPT_GATEWAY_BASE;
-  const result = await run(ctx.node, [path.join(ctx.root, 'src/shim.mjs'), '--prepare', '--cached', '--launcher'], { env, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const result = await run(ctx.node, [path.join(ctx.root, 'src/shim.mjs'), '--prepare', '--launcher', ...(useCache ? ['--cached'] : [])], { env, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
   const prepared = JSON.parse(result.stdout);
   if (prepared.refreshOnStart) atomic(statePath(ctx, 'route-state'), { version: 2, ...selection, refreshOnStart: true });
   return { env, prepared };
 }
-export async function ensureRouter(ctx, refresh = false, selection) {
+export async function ensureRouter(ctx, refresh = false, selection, { useCache = true } = {}) {
   selection ??= await entrySelection(ctx, 'apionly');
   return locked(ctx, async () => {
     const settings = routerSettings(ctx, selection);
@@ -164,7 +164,7 @@ export async function ensureRouter(ctx, refresh = false, selection) {
       }
       return existing;
     }
-    const { env, prepared } = await prepare(ctx, settings, selection);
+    const { env, prepared } = await prepare(ctx, settings, selection, useCache);
     const logPath = path.join(ctx.data, 'logs', 'provider-start.log'); fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
     const log = fs.openSync(logPath, 'w', 0o600);
     let child;
@@ -309,7 +309,8 @@ export async function configure(ctx, askExisting = false, apply = true, { skipAp
   if (base !== current.BASE_URL || key !== current.API_KEY) syncLegacySettings(ctx.root, settings.BASE_URL, settings.API_KEY);
   if (!apply) return { configured: true };
   const selection = await entrySelection(ctx, 'apionly');
-  await ensureRouter(ctx, true, selection);
+  // Explicit configuration must publish the refreshed menu before returning.
+  await ensureRouter(ctx, true, selection, { useCache: false });
   return { models: readJson(path.join(ctx.data, 'cache/models-smr.json'))?.models?.length || 0 };
 }
 
