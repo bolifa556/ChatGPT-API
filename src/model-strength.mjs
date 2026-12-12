@@ -17,7 +17,7 @@ export function canRequestFast(model) {
 const unknown = () => ({ status: 'unknown', levels: [], highest: null, source: '' });
 export function strengthLevels(value, source) {
   if (value === false) return { status: 'unsupported', levels: [], highest: null, source };
-  const values = Array.isArray(value) ? value : value?.enum ?? value?.levels ?? value?.supported_levels ?? value?.supported_efforts;
+  const values = Array.isArray(value) ? value : value?.enum ?? value?.levels ?? value?.supported_levels ?? value?.supported_efforts ?? value?.values;
   if (!Array.isArray(values) || values.length > 32) return null;
   const levels = [...new Set(values.map(item => typeof item === 'string' ? item : item?.effort ?? item?.value ?? item?.level)
     .map(level => typeof level === 'string' ? level.trim().toLowerCase() : level))];
@@ -35,8 +35,9 @@ function reported(model, kind) {
     if (!object || typeof object !== 'object') continue;
     const efforts = kind === 'reasoning' && object.thinking_config?.enabled?.efforts;
     for (const value of [...keys.map(key => object[key]), kind === 'reasoning' ? object.reasoning?.effort ?? object.reasoning?.properties?.effort : undefined,
-      object[kind], ...(kind === 'reasoning' ? [object.reasoning_effort, object['reasoning.effort'], object.thinking,
-        efforts && typeof efforts === 'object' && !Array.isArray(efforts) ? Object.keys(efforts) : efforts] : [])]) {
+      ...(kind === 'reasoning' ? [object.reasoning_effort, object['reasoning.effort'], object.reasoning?.efforts,
+        object.reasoning?.supported_reasoning_efforts, object.reasoning, object.thinking,
+        efforts && typeof efforts === 'object' && !Array.isArray(efforts) ? Object.keys(efforts) : efforts] : [object[kind]])]) {
       const result = strengthLevels(value, 'catalog'); if (result) return result;
     }
   }

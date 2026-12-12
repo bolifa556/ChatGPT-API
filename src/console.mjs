@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkUpdate, installUpdate } from './update.mjs';
 import { GatewaySources } from './gateway-sources.mjs';
 import { readEnvFile, readSettings, publicSettings, saveSettings, settingsRevision, atomicPrivate, overrideKey, redact } from './settings.mjs';
 import { officialModels, rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
@@ -35,9 +36,10 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   root = path.resolve(root);
   cleanManagedLogs(root);
   let env = readEnvFile(path.join(root, 'data/.env'));
-  const version = readJson(path.join(root, 'package.json'), { version: '3.1.5' }).version;
+  let pendingCatalog, available, installing = false;
+  let version = readJson(path.join(root, 'package.json'), { version: '3.1.5' }).version;
   const build = crypto.createHash('sha256');
-  for (const file of ['src/console.mjs', 'src/model-probe.mjs', 'src/model-context.mjs', 'src/model-strength.mjs', 'src/settings.mjs', 'src/transport.mjs', 'assets/console/index.html', 'assets/console/console.js', 'assets/console/console.css']) {
+  for (const file of ['src/console.mjs', 'src/update.mjs', 'src/model-probe.mjs', 'src/model-context.mjs', 'src/model-strength.mjs', 'src/settings.mjs', 'src/transport.mjs', 'assets/console/index.html', 'assets/console/console.js', 'assets/console/console.css']) {
     build.update(fs.readFileSync(path.join(moduleRoot, file)));
   }
   const buildId = build.digest('hex');
@@ -67,7 +69,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
     server.close(resolve);
     server.closeAllConnections();
   });
-  const idle = ms => { if (open) { clearTimeout(idleTimer); idleTimer = setTimeout(close, ms); idleTimer.unref(); } };
+  const idle = ms => { if (open && !installing) { clearTimeout(idleTimer); idleTimer = setTimeout(close, ms); idleTimer.unref(); } };
   const token = crypto.randomBytes(32).toString('hex');
   const assetRoot = path.join(root, 'assets/console');
   async function runtime() {
@@ -112,7 +114,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   }
   function refreshModels() {
     const revision = settingsRevision(readSettings(root, readEnvFile(path.join(root, 'data/.env'))));
-    if (refresh && refreshRevision !== revision) return refresh.then(() => refreshModels());
+    if (refresh && refreshRevision !== revision) return refresh.then(refreshModels, refreshModels);
     if (!refresh) refresh = (async () => {
       refreshRevision = revision;
       env = readEnvFile(path.join(root, 'data/.env'));
@@ -167,7 +169,10 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           if (url.searchParams.has('opening') && !views.size) idle(BROWSER_OPEN_MS);
           return json(res, 200, { service: 'chatgpt-api-console', version, identity, buildId });
         }
-        if (req.method === 'GET' && url.pathname === '/api/state') return json(res, 200, await state());
+        if (req.method === 'GET' && url.pathname === '/api/state') {
+          if (url.searchParams.has('ready')) await Promise.all([pendingCatalog, refresh]);
+          return json(res, 200, await state());
+        }
         if (req.method === 'POST' && url.pathname === '/api/keys/reveal') {
           if (!String(req.headers['content-type']).startsWith('application/json')) return json(res, 415, { error: '需要 JSON 请求。' });
           const value = await requestBody(req);
@@ -186,13 +191,41 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           settings = saveSettings(root, value, env);
           const addedSource = settings.providers.some(profile => profile.enabled && !previous.providers.some(old =>
             old.enabled && old.id === profile.id && old.baseUrl === profile.baseUrl && old.apiKey === profile.apiKey));
+          if (url.searchParams.has('auto')) {
+            if (addedSource) pendingCatalog = refreshModels().catch(() => {});
+            return json(res, 200, { settings: publicSettings(settings), addedSource });
+          }
           if (addedSource) await refreshModels();
           return json(res, 200, await state());
         }
         if (req.method === 'POST' && url.pathname === '/api/refresh') {
           await refreshModels(); return json(res, 200, await state());
         }
+        if (req.method === 'POST' && url.pathname === '/api/update/check') {
+          if (installing) return json(res, 409, { error: '正在更新，请稍候。' });
+          available = await checkUpdate(version);
+          return json(res, 200, { version: available?.version || null });
+        }
+        if (req.method === 'POST' && url.pathname === '/api/update/install') {
+          const request = await requestBody(req);
+          if (installing || !available || available.version !== request.version ||
+              readJson(path.join(root, 'package.json'))?.version !== version)
+            return json(res, 409, { error: '版本已变化，请重新检测更新。' });
+          installing = true;
+          clearTimeout(idleTimer);
+          try {
+            const update = available;
+            await installUpdate(root, update);
+            version = update.version;
+            available = null;
+            return json(res, 200, { version });
+          } finally {
+            installing = false;
+            if (!views.size) idle(LAST_PAGE_MS);
+          }
+        }
         if (req.method === 'POST' && url.pathname === '/api/close') {
+          if (installing) return json(res, 409, { error: '正在更新，请稍候。' });
           res.once('finish', close);
           return json(res, 200, { closed: true });
         }

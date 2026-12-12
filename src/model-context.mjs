@@ -5,7 +5,7 @@ import path from 'node:path';
 export const DEFAULT_CONTEXT_WINDOW = 262000;
 export const MAX_DEFAULT_CONTEXT_WINDOW = 500000;
 export const contextFields = ['context_window', 'max_context_window', 'context_length', 'max_model_len',
-  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'max_context_length', 'max_position_embeddings', 'input_token_limit', 'limits', 'model_info', 'architecture', 'top_provider'];
+  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'max_context_length', 'max_context_tokens', 'contextWindow', 'maxContextWindow', 'inputTokenLimit', 'max_position_embeddings', 'input_token_limit', 'limits', 'model_info', 'architecture', 'top_provider'];
 export function tokenCount(value) {
   if (typeof value === 'string') {
     const match = value.trim().replaceAll(',', '').match(/^(\d+(?:\.\d+)?)\s*([kKmM]?)$/);
@@ -21,10 +21,11 @@ export function reportedCapacity(model) {
   const deployed = tokenCount(model?.max_model_len) || tokenCount(model?.limits?.max_model_len) ||
     tokenCount(model?.model_info?.max_model_len);
   if (deployed) return deployed;
-  const maxWindow = objects.map(object => tokenCount(object?.max_context_window) || tokenCount(object?.max_context_length)).find(Boolean);
+  const maxWindow = objects.map(object => tokenCount(object?.max_context_window) || tokenCount(object?.max_context_length) ||
+    tokenCount(object?.max_context_tokens) || tokenCount(object?.maxContextWindow)).find(Boolean);
   const contextLength = objects.map(object => tokenCount(object?.context_length)).find(Boolean);
-  const defaultWindow = objects.map(object => tokenCount(object?.context_window)).find(Boolean);
-  const explicitInput = objects.flatMap(object => ['max_sequence_length', 'max_input_tokens', 'max_input_length', 'input_token_limit']
+  const defaultWindow = objects.map(object => tokenCount(object?.context_window) || tokenCount(object?.contextWindow)).find(Boolean);
+  const explicitInput = objects.flatMap(object => ['max_sequence_length', 'max_input_tokens', 'max_input_length', 'input_token_limit', 'inputTokenLimit']
     .map(key => tokenCount(object?.[key]))).filter(Boolean);
   const window = maxWindow || contextLength;
   if (explicitInput.length) return Math.min(...explicitInput, window ?? Infinity);

@@ -15,7 +15,7 @@ import { atomicPrivate } from './settings.mjs';
 import { errorDetails, describeError } from './diagnostics.mjs';
 
 const quotaGuard = /(?<![\w$])([A-Za-z_$][\w$]*)="local"===([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\|\|\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g;
-const quotaAssetRevision = 8;
+const quotaAssetRevision = 9;
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function scopeContextWindow(source, key) {
   if (!source.includes('"tokenUsageInfo"')) return { text: source, count: 0 };
@@ -49,7 +49,7 @@ function scopeContextWindow(source, key) {
   return { text, count };
 }
 function scopeComposerSubmission(source, key) {
-  if (!source.includes('activeCollaborationMode:') && !source.includes('n("eLmE")')) return { text: source, count: 0, legacyCount: 0 };
+  if (!source.includes('activeCollaborationMode:') && !source.includes('n("eLmE")') && !source.includes('"a6kU"')) return { text: source, count: 0, legacyCount: 0 };
   const identifier = '[A-Za-z_$][\\w$]*';
   const variable = '(?<![\\w$])';
   const hardReads = new RegExp(variable + '(' + identifier + ')=\\(0,' + identifier + '\\.(' + identifier + ')\\)\\((' + identifier + ')\\.(' + identifier + '),(' + identifier + ')\\)', 'g');
@@ -85,13 +85,21 @@ function scopeComposerSubmission(source, key) {
     const [, mode, disabled] = component;
     const start = Math.max(0, component.index - 40000);
     const before = source.slice(start, component.index);
+    // The current renderer wraps the quota selector in a second hook and
+    // memoizes an array that also contains literal false placeholders.
+    const hook = '\\(0,' + identifier + '\\.' + identifier + '\\)\\(';
+    const reads = new RegExp(variable + '(' + identifier + ')=' + hook + '(?:' + hook + ')?(' + identifier + ')\\.o,(' + identifier + ')\\)', 'g');
+    const selectors = [...before.matchAll(reads)].filter(match =>
+      new RegExp(variable + escaped(match[2]) + '=' + identifier + '\\("a6kU"\\)').test(source));
+    if (!selectors.length) continue;
+    legacyCount++;
     const join = [...before.matchAll(new RegExp(variable + escaped(disabled) + '=(' + identifier + ')\\.join\\(","\\)', 'g'))].at(-1);
     if (!join) continue;
-    const list = [...before.slice(0, join.index).matchAll(new RegExp(variable + escaped(join[1]) + '=\\[(' + identifier + '(?:,' + identifier + ')*)\\]\\.filter\\(Boolean\\)', 'g'))].at(-1);
+    const part = '(?:' + identifier + '|![01])';
+    const list = [...before.slice(0, join.index).matchAll(new RegExp(variable + escaped(join[1]) + '=\\[(' + part + '(?:,' + part + ')*)\\]\\.filter\\(Boolean\\)', 'g'))].at(-1);
     if (!list) continue;
     const reasons = list[1].split(',');
-    const selector = [...before.slice(0, list.index).matchAll(new RegExp(variable + '(' + identifier + ')=\\(0,' + identifier + '\\.\\w+\\)\\((' + identifier + ')\\.o,(' + identifier + ')\\)', 'g'))]
-      .findLast(match => reasons.includes(match[1]) && source.includes(match[2] + '=') && new RegExp(escaped(match[2]) + '=' + identifier + '\\("a6kU"\\)').test(source));
+    const selector = selectors.findLast(match => match.index < list.index && reasons.includes(match[1]));
     if (!selector) continue;
     const gateway = '"local"===' + selector[3] + '&&globalThis[' + JSON.stringify(key) + ']?.models?.has(' + mode + '?.settings?.model)';
     const native = join[1] + '.join(",")';
@@ -244,7 +252,7 @@ export function nativeQuotaAssets(archive, cacheFile = '', includeSource = true)
         const quota = contents.includes('sendBlocked:') && contents.includes('rateLimitWarningThreshold:');
         const fast = contents.includes('serviceTierAccess:') && contents.includes('authMethod==="amazonBedrock"');
         const composer = (contents.includes('submitDisabledReasons:') || contents.includes('submitDisabled:'))
-          && (contents.includes('"reserve-limit"') || contents.includes('"eLmE"') || contents.includes('selectedModel:'));
+          && (contents.includes('"reserve-limit"') || contents.includes('"eLmE"') || contents.includes('"a6kU"') || contents.includes('selectedModel:'));
         const context = contents.includes('"tokenUsageInfo"');
         if (!quota && !fast && !composer && !context) continue;
         const source = contents.toString(), adapted = scopeNativeQuota(source, 'quota_probe');

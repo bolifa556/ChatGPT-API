@@ -10,6 +10,8 @@ try {
   assert.equal(reportedCapacity({ context_window: '256K', max_input_tokens: '1M' }), 1000000);
   assert.equal(reportedCapacity({ context_window: '256K', capabilities: { max_context_length: '1M' } }), 1000000);
   assert.equal(reportedCapacity({ max_context_length: '1M', limits: { max_input_tokens: 64000 } }), 64000);
+  assert.equal(reportedCapacity({ contextWindow: '256K', maxContextWindow: '1M' }), 1000000);
+  assert.equal(reportedCapacity({ model_info: { max_context_tokens: '1M' }, inputTokenLimit: 128000 }), 128000);
   assert.equal(DEFAULT_CONTEXT_WINDOW, 262000);
   assert.equal(tokenCount('1M'), 1000000); assert.equal(tokenCount('256k'), 256000);
   assert.equal(tokenCount('1.001K'), 1001);

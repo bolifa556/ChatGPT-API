@@ -137,7 +137,10 @@ export async function prepareInstallation(releaseArg, destinationArg) {
   const manifestHash = crypto.createHash('sha256').update(manifestBytes).digest('hex');
   const marker = path.join(ctx.data, 'state/dmg-package.json');
   const previous = provider.readJson(marker);
-  if (previous?.manifestHash === manifestHash && fs.existsSync(ctx.node) && fs.existsSync(path.join(destination, 'macos/provider.mjs'))) {
+  const installedVersion = provider.readJson(path.join(destination, 'package.json'))?.version;
+  const bundledVersion = JSON.parse(manifestBytes).version;
+  const newer = installedVersion && installedVersion.localeCompare(bundledVersion, 'en', { numeric: true }) > 0;
+  if ((newer || previous?.manifestHash === manifestHash) && fs.existsSync(ctx.node) && fs.existsSync(path.join(destination, 'macos/provider.mjs'))) {
     return { ctx, provider, updated: false };
   }
   provider.requireClosedClient();

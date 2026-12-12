@@ -74,6 +74,8 @@ saveSettings(root, { ...publicSettings(readSettings(root)), contextOverrides: { 
   strengthOverrides: { [overrideKey('default', 'Vendor/manual-only')]: { reasoning: ['medium'] } } });
 let consoleServer;
 try {
+  assert.deepEqual(probeLevels({ error: { param: 'reasoning.effort', message: 'Allowed values are: low, medium, high' } }), ['low','medium','high']);
+  assert.deepEqual(probeLevels({ error: { param: 'quality', message: 'Allowed values are: low, high' } }), []);
   assert.deepEqual(probeLevels({ error: { message: 'unknown variant, expected one of none, low, high' } }), []);
   assert.deepEqual(probeLevels({ error: { param: 'reasoning.effort', allowed_values: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] } }), ['low', 'medium', 'high', 'xhigh', 'max']);
   assert.deepEqual(probeLevels({ error: { message: 'level invalid_probe not supported, valid levels: low, high, max (minimal and medium aliases are accepted)' } }), ['low', 'high', 'max']);

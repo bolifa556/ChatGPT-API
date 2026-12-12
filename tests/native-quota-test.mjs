@@ -136,6 +136,21 @@ try {
   assert.deepEqual(speed('local', { tn: () => ({ authMethod: 'chatgpt' }), W6: () => restricted }).serviceTierAccess, access);
   assert.equal(speed('remote', { tn: () => null, W6: () => restricted }).serviceTierAccess, null);
   const currentSubmitSource = 'var R=n("a6kU");let reason=(0,i.read)(R.o,host),active={settings:{model}},reasons=[other,reason].filter(Boolean);let disabled=reasons.join(",");return{activeCollaborationMode:active,submitDisabledReasons:disabled};';
+  const wrapped = currentSubmitSource.replace('(0,i.read)(R.o,host)', '(0,i.read)((0,i.atom)(R.o,host))')
+    .replace('[other,reason]', '[other,!1,reason]');
+  const modern = scopeNativeQuota(wrapped, key);
+  assert.equal(modern.submitCount, 1);
+  const send = new Function('host', 'model', 'other', 'n', 'i', modern.text);
+  for (const model of ['Gateway/model', 'official', null]) for (const host of ['local', 'remote']) {
+    for (const other of ['', 'provider-limit', 'permission-blocked', 'policy-violation']) {
+      const actual = send(host, model, other, () => ({ o: usageReasons }), { read: v => v, atom: v => v });
+      const expected = host === 'local' && model === 'Gateway/model' ? other : [other, usageReasons].filter(Boolean).join(',');
+      assert.equal(actual.submitDisabledReasons, expected);
+    }
+  }
+  const changed = scopeNativeQuota(wrapped.replace('reasons.join(",")', 'combine(reasons)'), key);
+  assert.equal(changed.submitCount, 0);
+  assert.equal(changed.legacySubmitCount, 1);
   const currentSubmitAdapter = scopeNativeQuota(currentSubmitSource, key);
   assert.equal(currentSubmitAdapter.submitCount, 1);
   const submit = new Function('host', 'model', 'other', 'n', 'i', currentSubmitAdapter.text);

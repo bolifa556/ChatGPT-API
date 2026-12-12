@@ -14,10 +14,14 @@ function connectLifetime() {
   }).catch(() => {});
 }
 connectLifetime();
-window.addEventListener('pagehide', () => lifetime.abort());
+window.addEventListener('pagehide', () => {
+  document.activeElement?.blur();
+  flush();
+  lifetime.abort();
+});
 window.addEventListener('pageshow', event => { if (event.persisted) connectLifetime(); });
 history.replaceState(null, '', location.pathname);
-let data, draft, dirty = false, busy = false, toastTimer;
+let data, draft, dirty = false, saving, saveTimer, toastTimer, refreshing = 0;
 const savedKeyMask = '••••••••••••••••';
 const icon = (paths, className = '') => '<svg class="' + className + '" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + paths + '</svg>';
 const pencilIcon = icon('<path d="m15 5 4 4M5 19l4-1L20 7a2.8 2.8 0 0 0-4-4L5 14l-1 6Z"/>');
@@ -85,18 +89,69 @@ for (const anchor of helpAnchors) {
 }
 document.addEventListener('keydown', event => { if (event.key === 'Escape') for (const anchor of helpAnchors) anchor.classList.add('help-dismissed'); });
 async function api(route, body) {
-  const response = await fetch('/api/' + route, { method: body === undefined ? 'GET' : 'POST', headers: { authorization: 'Bearer ' + token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  const content = body === undefined ? undefined : JSON.stringify(body);
+  const response = await fetch('/api/' + route, { keepalive: route === 'settings?auto' && new Blob([content]).size < 64000, method: body === undefined ? 'GET' : 'POST', headers: { authorization: 'Bearer ' + token, ...(body === undefined ? {} : { 'content-type': 'application/json' }) }, body: content });
   const result = await response.json(); if (!response.ok) throw new Error(result.error || '操作未完成。'); return result;
 }
 function toast(message) { clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').hidden = false; toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 5500); }
-function changed() { dirty = true; updateSavebar(); }
-function updateSavebar() {
-  $('.savebar').classList.toggle('dirty', dirty);
-  $('#save-settings').disabled = !dirty || busy; $('#refresh-models').disabled = busy || dirty;
-  $('#save-status').textContent = busy ? '正在处理…' : dirty ? '未保存' : '已保存';
-  $('#add-source').disabled = busy;
-  for (const control of document.querySelectorAll('.source-card input,.source-card button,.model-value,.image-strength,#image-routing')) control.disabled = busy;
-  for (const control of document.querySelectorAll('.image-default')) control.disabled = busy || control.dataset.automatic === 'true';
+function changed() {
+  dirty = true;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, 250);
+}
+async function flush() {
+  clearTimeout(saveTimer);
+  if (saving) return saving;
+  if (!dirty) return true;
+  saving = saveChanges();
+  try { return await saving; } finally { saving = null; }
+}
+async function saveChanges() {
+  while (dirty) {
+    dirty = false;
+    const body = structuredClone(draft);
+    // An unfinished source must not block edits to existing models.
+    body.providers = body.providers.flatMap(p => {
+      if (p.baseUrl.trim() && (p.apiKey?.trim() || p.keyConfigured)) return [p];
+      const previous = data.settings.providers.find(old => old.id === p.id);
+      return previous?.keyConfigured ? [previous] : [];
+    });
+    if (!body.providers.length && data.settings.providers.every(p => !p.keyConfigured)) body.providers = data.settings.providers;
+    if (!body.providers.length) continue;
+    try {
+      const result = await api('settings?auto', body);
+      data.settings = result.settings;
+      draft.revision = result.settings.revision;
+      draft.preferredProviderId = result.settings.preferredProviderId;
+      for (const saved of result.settings.providers) {
+        const provider = draft.providers.find(p => p.id === saved.id);
+        const sent = body.providers.find(p => p.id === saved.id);
+        if (!provider || !sent) continue;
+        provider.keyConfigured = saved.keyConfigured;
+        if (sent.apiKey && sent.apiKey === provider.apiKey) delete provider.apiKey;
+      }
+      if (result.addedSource) refreshCatalog(false);
+    } catch (error) { dirty = true; toast(error.message); return false; }
+  }
+  return true;
+}
+async function refreshCatalog(manual) {
+  const button = $('#refresh-models');
+  const ticket = ++refreshing;
+  button.disabled = true;
+  try {
+    const result = manual ? await api('refresh', {}) : await api('state?ready');
+    if (ticket !== refreshing) return;
+    Object.assign(data, { models: result.models, sources: result.sources, automaticImageModels: result.automaticImageModels });
+    if (!$('#sources').contains(document.activeElement)) renderSources();
+    else for (const card of document.querySelectorAll('.source-card')) {
+      const provider = draft.providers.find(p => p.id === card.dataset.id);
+      if (provider) showSourceStatus(card, provider);
+    }
+    if (!$('.model-editor')) renderModels();
+    updateCounts();
+  } catch (error) { toast(error.message); }
+  finally { if (ticket === refreshing) button.disabled = false; }
 }
 function field(provider, name, label, placeholder = '', full = false) {
   const secret = name === 'apiKey';
@@ -119,7 +174,12 @@ function bindSourceTitle(card, provider) {
   title.querySelector('.rename-source').onclick = () => {
     title.innerHTML = '<form class="rename-form"><input class="rename-input" type="text" value="' + escape(provider.name) + '" aria-label="来源名称" maxlength="100" required autocomplete="off"><button class="quiet-action rename-confirm" type="submit">确定</button><button class="quiet-action rename-cancel" type="button">取消</button></form>';
     const form = title.querySelector('form'), input = form.querySelector('input');
-    const close = () => { bindSourceTitle(card, provider); title.querySelector('.rename-source').focus(); };
+    let finished = false;
+    const close = () => { finished = true; bindSourceTitle(card, provider); };
+    form.onfocusout = event => {
+      if (finished || form.contains(event.relatedTarget)) return;
+      if (input.value.trim()) form.requestSubmit(); else close();
+    };
     form.onsubmit = event => {
       event.preventDefault(); const name = input.value.trim();
       input.setCustomValidity(name ? '' : '请输入来源名称。'); if (!input.reportValidity()) return;
@@ -175,31 +235,48 @@ function bindKey(card, provider) {
     finally { button.disabled = false; button.removeAttribute('aria-busy'); }
   };
 }
+function showSourceStatus(card, provider) {
+  const state = data.sources.find(source => source.id === provider.id);
+  const badge = card.querySelector('.status-pill');
+  badge.textContent = !provider.enabled ? '已停用' : state?.models ? state.models + ' 个模型' + (state.cached ? ' · 缓存' : '') : state?.error ? '连接失败' : '未加载';
+  badge.classList.toggle('failed', Boolean(provider.enabled && state?.error));
+  card.querySelector('.source-error').textContent = provider.enabled && state?.error || '';
+}
 function renderSources() {
   $('#sources').innerHTML = draft.providers.map(provider => {
-    const state = data.sources.find(source => source.id === provider.id);
-    const status = !provider.enabled ? '已停用' : state?.models ? state.models + ' 个模型' + (state.cached ? ' · 缓存' : '') : state?.error ? '连接失败' : '未加载';
     return `<article class="source-card" data-id="${provider.id}">
-      <div class="source-head"><div class="source-title">${sourceTitle(provider)}</div><div class="source-tools"><span class="status-pill ${provider.enabled && state?.error ? 'failed' : ''}">${escape(status)}</span><label class="toggle"><input type="checkbox" data-field="enabled" aria-label="启用 ${escape(provider.name)}" ${provider.enabled ? 'checked' : ''}><span></span></label><button class="icon-button danger remove" aria-label="移除 ${escape(provider.name)}">×</button></div></div>
+      <div class="source-head"><div class="source-title">${sourceTitle(provider)}</div><div class="source-tools"><span class="status-pill"></span><label class="toggle"><input type="checkbox" data-field="enabled" aria-label="启用 ${escape(provider.name)}" ${provider.enabled ? 'checked' : ''}><span></span></label><button class="icon-button danger remove" aria-label="移除 ${escape(provider.name)}">×</button></div></div>
       <div class="field-grid">${field(provider, 'baseUrl', 'API 地址', 'https://api.example.com/v1', true)}${field(provider, 'apiKey', 'API Key')}</div>
-      ${provider.enabled && state?.error ? '<p class="source-error">' + escape(state.error) + '</p>' : ''}</article>`;
+      <p class="source-error"></p></article>`;
   }).join('');
   for (const card of document.querySelectorAll('.source-card')) {
     const provider = draft.providers.find(item => item.id === card.dataset.id);
+    showSourceStatus(card, provider);
+    card.addEventListener('keydown', event => {
+      if (event.key === 'Enter' && event.target.dataset.field) event.target.blur();
+    });
     card.addEventListener('input', event => {
+      const input = event.target;
+      if (input.dataset.field !== 'apiKey' || input.dataset.masked === 'true') return;
+      provider.apiKey = input.value;
+      changed();
+    });
+    card.addEventListener('change', event => {
       const input = event.target, name = input.dataset.field; if (!name) return;
-      if (name === 'apiKey') {
-        if (input.dataset.masked === 'true' && input.value === savedKeyMask) return;
-        input.dataset.masked = 'false';
+      if (name === 'enabled' && !input.checked && !draft.providers.some(p => p !== provider && p.enabled)) {
+        input.checked = true; toast('请至少启用一个 API 来源。'); return;
       }
+      if (name === 'apiKey') return;
       provider[name] = input.type === 'checkbox' ? input.checked : input.value;
       if (name === 'enabled') {
+        showSourceStatus(card, provider);
         if (!provider.enabled && draft.defaultImageModel?.providerId === provider.id) draft.defaultImageModel = null;
         renderModels();
       }
       changed(); updateCounts();
     });
     card.querySelector('.remove').onclick = () => {
+      if (!draft.providers.some(p => p !== provider && p.enabled)) { toast('请至少保留一个启用的 API 来源。'); return; }
       if (!confirm('移除“' + provider.name + '”？已有聊天记录不会被删除。')) return;
       draft.providers = draft.providers.filter(item => item.id !== provider.id);
       for (const key of Object.keys(draft.contextOverrides)) if (JSON.parse(key)[0] === provider.id) delete draft.contextOverrides[key];
@@ -350,16 +427,15 @@ function renderModels() {
     changed(); renderModels();
     [...document.querySelectorAll('.image-default')].find(item => item.dataset.id === model.id)?.focus();
   };
-  updateSavebar();
+
 }
 function render(result) {
   data = result; draft = structuredClone(result.settings); dirty = false;
   $('#version').textContent = 'v' + result.version;
-  $('#notice').hidden = !result.configurationSaved || !result.runtime.restartRequired;
-  $('#notice').textContent = '设置已保存。完全退出并重新打开 ChatGPT 后，加载新的 API 来源、模型菜单和上下文设置。';
+  $('#add-source').disabled = $('#refresh-models').disabled = $('#check-update').disabled = false;
   renderSourceFilters();
   setChoices($('#image-routing'), [{ value: 'official', label: '官方生图设置' }, { value: 'custom', label: '自定义生图设置' }], draft.imageRouting);
-  renderSources(); renderModels(); updateCounts(); updateSavebar();
+  renderSources(); renderModels(); updateCounts();
 }
 function view(name) {
   closeChoice();
@@ -375,20 +451,27 @@ $('#add-source').onclick = () => {
   if (!draft) return;
   const id = 'p_' + crypto.randomUUID().replaceAll('-', '').slice(0, 12);
   draft.providers.push({ id, name: 'API 来源 ' + (draft.providers.length + 1), baseUrl: '', apiKey: '', enabled: true, imageModel: '', imageEditModel: '', imageEditFormat: 'json' });
-  changed(); renderSources(); renderSourceFilters(); updateCounts(); $('.source-card:last-child [data-field=baseUrl]').focus();
+  renderSources(); renderSourceFilters(); updateCounts(); $('.source-card:last-child [data-field=baseUrl]').focus();
 };
 $('#model-search').oninput = renderModels; $('#model-source-filter').onchange = renderModels;
 $('#image-routing').onchange = () => { draft.imageRouting = $('#image-routing').value; changed(); };
-$('#save-settings').onclick = async () => {
-  const discover = draft.providers.some(provider => provider.enabled && !data.settings.providers.some(saved =>
-    saved.enabled && saved.id === provider.id && saved.baseUrl === provider.baseUrl && !provider.apiKey));
-  busy = true; updateSavebar();
-  const button = $('#save-settings'); button.textContent = discover ? '正在检测模型…' : '正在保存…';
-  try { render(await api('settings', draft)); toast('已保存，重开客户端后应用。'); }
-  catch (error) { toast(error.message); }
-  finally { busy = false; button.textContent = '保存设置'; updateSavebar(); }
+$('#refresh-models').onclick = async () => {
+  if (await flush() && !$('#refresh-models').disabled) await refreshCatalog(true);
 };
-$('#refresh-models').onclick = async () => { busy = true; updateSavebar(); const button = $('#refresh-models'); button.textContent = '正在检测…'; try { render(await api('refresh', {})); toast('模型目录已更新。'); } catch (error) { toast(error.message); } finally { busy = false; button.textContent = '刷新模型目录'; updateSavebar(); } };
-$('#close-console').onclick = async () => { if (dirty && !confirm('尚有未保存的修改，仍然退出？')) return; try { await api('close', {}); dirty = false; document.body.innerHTML = '<main class="closed"><div class="content"><h1>控制台已退出</h1><p>可以关闭此页面；需要时从安装目录重新打开控制台。</p></div></main>'; } catch (error) { toast(error.message); } };
-window.addEventListener('beforeunload', event => { if (dirty) { event.preventDefault(); event.returnValue = ''; } });
+$('#check-update').onclick = async () => {
+  const button = $('#check-update'), label = button.querySelector('span');
+  button.disabled = true;
+  try {
+    if (!await flush()) return;
+    label.textContent = '正在检测…';
+    const result = await api('update/check', {});
+    if (!result.version) { toast('已是最新版'); return; }
+    if (!confirm('发现新版本 v' + result.version + '，确认更新吗？\n\n保留现有设置和数据。更新后需重启客户端。')) return;
+    label.textContent = '正在更新…';
+    const installed = await api('update/install', { version: result.version });
+    $('#version').textContent = 'v' + installed.version;
+    alert('已更新至 v' + installed.version + '。请完全退出 ChatGPT，再从原入口启动。重新打开控制台即可使用新版设置。');
+  } catch (error) { toast(error.message); }
+  finally { button.disabled = false; label.textContent = '检测更新'; }
+};
 api('state').then(render).catch(error => { $('#load-error').textContent = error.message; $('#load-error').hidden = false; });
