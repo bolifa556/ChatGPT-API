@@ -86,6 +86,16 @@ export class NonGptAdapter {
         // attachment data and unchanged nested values shared until encoding.
         let item = value;
         if (releaseOriginal && item && typeof item === 'object') item = Array.isArray(item) ? [...item] : { ...item };
+        // Side chats carry earlier agent replies in a native envelope.
+        // Preserve the original in the history cache for a later switch back.
+        if (item?.type === 'agent_message') {
+          const body = item.content ?? item.text ?? item.message?.content ?? item.message ?? item.body;
+          const parts = Array.isArray(body) ? body : [body];
+          const content = parts.map(part => typeof part === 'string' ? { type: 'output_text', text: part }
+            : ['text', 'input_text'].includes(part?.type) ? { ...part, type: 'output_text' } : part);
+          if (content.length && content.every(part => part?.type === 'output_text' && typeof part.text === 'string'))
+            return [{ type: 'message', role: 'assistant', content, ...(item.id && { id: item.id }), ...(item.phase && { phase: item.phase }) }];
+        }
         if (item?.type === 'configuration_update') {
           // Native GPT keeps these controls in history for prompt caching.
           // Other protocols express the effective settings on the request.

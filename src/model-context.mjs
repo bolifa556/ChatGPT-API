@@ -1,10 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_CONTEXT_WINDOW = 262000;
 export const MAX_DEFAULT_CONTEXT_WINDOW = 500000;
 export const contextFields = ['context_window', 'max_context_window', 'context_length', 'max_model_len',
-  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'limits', 'model_info', 'architecture', 'top_provider'];
+  'max_input_tokens', 'max_input_length', 'max_sequence_length', 'max_context_length', 'max_position_embeddings', 'input_token_limit', 'limits', 'model_info', 'architecture', 'top_provider'];
 export function tokenCount(value) {
   if (typeof value === 'string') {
     const match = value.trim().replaceAll(',', '').match(/^(\d+(?:\.\d+)?)\s*([kKmM]?)$/);
@@ -15,20 +16,27 @@ export function tokenCount(value) {
   return Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 export function reportedCapacity(model) {
-  const objects = [model, model?.limits, model?.model_info, model?.architecture, model?.top_provider];
+  const objects = [model, model?.limits, model?.model_info, model?.architecture, model?.top_provider, model?.capabilities];
   // Catalogs can publish the deployment limit alongside the model description.
   const deployed = tokenCount(model?.max_model_len) || tokenCount(model?.limits?.max_model_len) ||
     tokenCount(model?.model_info?.max_model_len);
   if (deployed) return deployed;
-  const maxWindow = objects.map(object => tokenCount(object?.max_context_window)).find(Boolean);
+  const maxWindow = objects.map(object => tokenCount(object?.max_context_window) || tokenCount(object?.max_context_length)).find(Boolean);
   const contextLength = objects.map(object => tokenCount(object?.context_length)).find(Boolean);
   const defaultWindow = objects.map(object => tokenCount(object?.context_window)).find(Boolean);
-  const window = maxWindow || contextLength || defaultWindow;
-  for (const object of objects) {
-    const limits = ['max_sequence_length', 'max_input_tokens', 'max_input_length'].map(key => tokenCount(object?.[key])).filter(Boolean);
-    if (limits.length) return Math.min(...limits, window ?? Infinity);
-  }
-  return window || null;
+  const explicitInput = objects.flatMap(object => ['max_sequence_length', 'max_input_tokens', 'max_input_length', 'input_token_limit']
+    .map(key => tokenCount(object?.[key]))).filter(Boolean);
+  const window = maxWindow || contextLength;
+  if (explicitInput.length) return Math.min(...explicitInput, window ?? Infinity);
+  return window || defaultWindow || objects.map(object => tokenCount(object?.max_position_embeddings)).find(Boolean) || null;
+}
+export function officialModels(root) {
+  const read = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return {}; } };
+  const native = read(path.join(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'models_cache.json'));
+  const saved = read(path.join(root, 'data/cache/catalog-state.json'));
+  if (!Array.isArray(native.models) || !native.models.length ||
+      saved.official?.length && Date.parse(saved.officialAt) > Date.parse(native.fetched_at)) return saved.official || [];
+  return native.models;
 }
 export function contextKey(base, id) {
   const url = new URL(base);
@@ -51,20 +59,18 @@ export function rememberContexts({ file, base, models, official = [], known = {}
   for (const model of models) {
     const key = contextKey(base, model.id), previous = cache.entries[key];
     const documented = documentedCapacity(model.id, known);
-    // 3.1.0 could cache a native default window as a gateway's actual capacity.
-    // Correct only that inferred record from local specifications; upstream limits remain authoritative.
-    const inferredDefault = previous?.source === 'native-model-catalog' && documented?.capacity > previous.capacity;
     const fallback = ['unreported', 'probe-fallback', 'default-context-window'].includes(previous?.source);
     let found, capacity = reportedCapacity(model);
     if (capacity) found = { capacity, source: 'gateway-model-metadata' };
-    if (!found && previous && tokenCount(previous.capacity) && !inferredDefault && !fallback) continue;
-    if (!found && documented?.capacity) found = documented;
+    if (!found && previous?.source === 'gateway-model-metadata' && tokenCount(previous.capacity)) continue;
     const leaf = model.id.split('/').at(-1);
     if (!found && (/^gpt(?:-|\d)/i.test(leaf) || /^gpt\//i.test(model.id))) {
       const native = official.find(item => item.slug?.toLowerCase() === leaf.toLowerCase());
       capacity = tokenCount(native?.max_context_window);
       if (capacity) found = { capacity, source: 'native-model-catalog-max' };
     }
+    if (!found && previous?.source !== 'native-model-catalog-max' && documented?.capacity) found = documented;
+    if (!found && previous && tokenCount(previous.capacity) && !fallback) continue;
     const next = found || { capacity: DEFAULT_CONTEXT_WINDOW, source: 'default-context-window' };
     if (Object.entries(next).every(([field, value]) => previous?.[field] === value)) continue;
     const { aliasOf, ...savedFields } = previous || {};

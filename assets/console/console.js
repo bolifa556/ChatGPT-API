@@ -220,8 +220,8 @@ const strengthLabel = value => value;
 const explicitStrengths = capability => (capability?.levels || []).filter(level => level !== 'auto');
 function capabilityFor(model, field) {
   const levels = draft.strengthOverrides?.[model.overrideKey]?.[field];
-  if (!levels) return model.strengths?.[field];
-  const ranks = { auto: -1, none: 0, off: 0, minimal: 1, low: 2, standard: 2, medium: 3, high: 4, hd: 4, xhigh: 5, max: 6, ultra: 7 };
+  if (!levels) return (model.detectedStrengths || model.strengths)?.[field];
+  const ranks = { auto: -1, none: 0, off: 0, minimal: 1, low: 2, standard: 2, medium: 3, high: 4, hd: 4, xhigh: 5, max: 6, ultra: 7, persistent: 8 };
   const ordered = levels.every(level => Object.hasOwn(ranks, level.toLowerCase()));
   const values = ordered ? [...levels].sort((a, b) => ranks[a.toLowerCase()] - ranks[b.toLowerCase()]) : levels;
   return { status: 'known', levels: values, highest: ordered ? values.at(-1) : null, source: 'manual' };
@@ -246,10 +246,10 @@ function editModel(button, model) {
   input.autocomplete = 'off'; input.spellcheck = false;
   let initial;
   if (numeric) {
-    const capacity = draft.modelCapacities?.[model.overrideKey] || model.capacity;
+    const capacity = draft.modelCapacities?.[model.overrideKey] || model.detectedCapacity || model.capacity;
     initial = field === 'context' ? configuredWindow(model, capacity) : capacity;
     input.inputMode = 'decimal'; input.value = initial == null ? '' : String(initial / 1000);
-    if (field === 'context') input.placeholder = '留空恢复默认';
+    input.placeholder = '留空恢复默认';
   } else input.value = (capabilityFor(model, field)?.levels || []).join(' / ');
   button.replaceWith(input); input.focus(); input.select();
   let cancelled = false;
@@ -267,7 +267,11 @@ function editModel(button, model) {
       const key = model.overrideKey;
       if (numeric) {
         const value = parseContextK(input.value);
-        if (field === 'context' && !input.value.trim()) {
+        if (field === 'capacity' && !input.value.trim()) {
+          if (Object.hasOwn(draft.modelCapacities || {}, key)) {
+            delete draft.modelCapacities[key]; changed();
+          }
+        } else if (field === 'context' && !input.value.trim()) {
           if (Object.hasOwn(draft.contextOverrides, key)) {
             delete draft.contextOverrides[key];
             changed();
@@ -278,8 +282,12 @@ function editModel(button, model) {
           target[key] = value; changed();
         }
       } else {
-        const levels = [...new Set(input.value.trim().split(/[\s,/|]+/).filter(Boolean))];
-        if (levels.length && levels.length <= 32 && levels.every(level => /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(level))) {
+        const levels = [...new Set(input.value.trim().toLowerCase().split(/[\s,/|]+/).filter(Boolean))];
+        if (!input.value.trim() && draft.strengthOverrides?.[key]?.[field]) {
+          delete draft.strengthOverrides[key][field];
+          if (!Object.keys(draft.strengthOverrides[key]).length) delete draft.strengthOverrides[key];
+          changed();
+        } else if (levels.length && levels.length <= 32 && levels.every(level => /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(level))) {
           draft.strengthOverrides ||= {}; draft.strengthOverrides[key] ||= {}; draft.strengthOverrides[key][field] = levels; changed();
         } else toast('请填写英文档位，用斜线或逗号分隔。');
       }
@@ -309,7 +317,7 @@ function renderModels() {
   const models = data.models.filter(model => draft.providers.some(provider => provider.id === model.providerId && provider.enabled) && (!source || model.providerId === source) && (model.name + (draft.providers.find(provider => provider.id === model.providerId)?.name || model.providerName)).toLowerCase().includes(search));
   $('#filtered-count').textContent = models.length + ' 个模型'; $('#models-empty').hidden = models.length > 0;
   $('#model-rows').innerHTML = models.map(model => {
-    const capacity = draft.modelCapacities?.[model.overrideKey] || model.capacity;
+    const capacity = draft.modelCapacities?.[model.overrideKey] || model.detectedCapacity || model.capacity;
     const actual = configuredWindow(model, capacity);
     const providerName = draft.providers.find(provider => provider.id === model.providerId)?.name || model.providerName;
     if (model.kind === 'image') {

@@ -71,7 +71,8 @@ saveSettings(fixture, { ...publicSettings(initial), defaultImageModel: null, con
   { ...initial.providers[0], apiKey: '', imageModel: '' }, { id: 'p_bbbbbbbb', name: 'Source B', baseUrl: upstream + '/b/v1', apiKey: keys.b, enabled: true },
 ] });
 assert.equal(readSettings(fixture).providers[0].apiKey, keys.a);
-const env = { ...process.env, CHATGPT_API_ROOT: fixture, CODEX_HOME: path.join(fixture, 'home') };
+process.env.CODEX_HOME = path.join(fixture, 'home');
+const env = { ...process.env, CHATGPT_API_ROOT: fixture };
 function run(args) {
   const child = spawn(process.execPath, [path.join(root, 'src/shim.mjs'), ...args], { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); children.push(child);
   let output = ''; child.stdout.on('data', value => { output += value; }); child.stderr.on('data', value => { output += value; });

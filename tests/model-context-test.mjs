@@ -7,6 +7,9 @@ import { DEFAULT_CONTEXT_WINDOW, reportedCapacity, tokenCount, contextKey, remem
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-context-'));
 const file = path.join(fixture, 'context.json'), base = 'https://gateway.invalid/v1';
 try {
+  assert.equal(reportedCapacity({ context_window: '256K', max_input_tokens: '1M' }), 1000000);
+  assert.equal(reportedCapacity({ context_window: '256K', capabilities: { max_context_length: '1M' } }), 1000000);
+  assert.equal(reportedCapacity({ max_context_length: '1M', limits: { max_input_tokens: 64000 } }), 64000);
   assert.equal(DEFAULT_CONTEXT_WINDOW, 262000);
   assert.equal(tokenCount('1M'), 1000000); assert.equal(tokenCount('256k'), 256000);
   assert.equal(tokenCount('1.001K'), 1001);

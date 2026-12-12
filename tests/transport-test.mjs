@@ -24,7 +24,7 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 let sequence = 0, socketId = 0;
 const socketIds = new WeakMap(), httpDowngrades = new Set();
-let temporaryUpgradeAttempts = 0;
+let temporaryUpgradeAttempts = 0, resetAttempts = 0;
 const output = model => ({ id: 'resp_transport_' + (++sequence), object: 'response', status: 'completed', model,
   output: [{ type: 'message', id: 'msg_transport_' + sequence, role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: 'fixture', annotations: [] }] }] });
 const originalToolCall = { type: 'custom_tool_call', id: 'ctc_fixture', call_id: 'call_fixture', name: 'fixture', input: 'original input', status: 'completed' };
@@ -60,7 +60,7 @@ try {
   const makeHttp = kind => http.createServer(async (req, res) => {
     try {
       if (kind === 'gateway') res.setHeader('x-bifrost-request-id', 'fixture-request');
-      if (req.url.includes('/models')) { res.end(JSON.stringify(kind === 'official' ? { models: [model] } : { data: [{ id: 'GPT/gpt-6-sol' }, { id: 'GPT/gpt-6.1-sol' }, { id: 'Other/test-model' }, { id: '阿里云订阅/config-fixture' }] })); return; }
+      if (req.url.includes('/models')) { res.end(JSON.stringify(kind === 'official' ? { models: [model] } : { data: [{ id: 'GPT/gpt-6-sol' }, { id: 'GPT/gpt-6.1-sol' }, { id: 'GPT/gpt-6.3-astra' }, { id: 'Other/test-model' }, { id: '阿里云订阅/config-fixture' }] })); return; }
       if (!socketIds.has(req.socket)) socketIds.set(req.socket, ++socketId);
       const chunks = []; for await (const chunk of req) chunks.push(chunk);
       const raw = Buffer.concat(chunks), encoding = req.headers['content-encoding'];
@@ -125,6 +125,7 @@ try {
   gateway.on('upgrade', (req, socket, head) => {
     // The shared fixture uses HTTP for these connections, without declaring the source HTTP-only.
     if (req.headers['x-test-native-ws'] !== '1') { socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return; }
+    if (req.headers['x-test-reset-ws'] && ++resetAttempts === 1) { socket.destroy(); return; }
     if (req.headers['x-test-temporary-ws'] && ++temporaryUpgradeAttempts === 1) {
       socket.end('HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'); return;
     }
@@ -138,6 +139,14 @@ try {
         if (body.type === 'response.interrupt') {
           send({ type: 'response.interrupt.accepted', response_id: body.response_id });
           send({ type: 'response.completed', response: { ...current, status: 'cancelled' } });
+          return;
+        }
+        if (body.rejectDisabled && body.reasoning?.effort === 'disabled') {
+          send({ type: 'error', status: 502, error: { type: 'invalid_request_error', message: 'level "disabled" not supported, valid levels: low, medium, high, xhigh, max' } });
+          return;
+        }
+        if (body.lostContext && body.previous_response_id) {
+          send({ type: 'error', status: 502, error: { type: 'previous_response_not_found' } });
           return;
         }
         if (body.expirePrevious && body.previous_response_id) {
@@ -408,6 +417,29 @@ try {
     ws.close();
   }
   checks.push('Both WebSocket routes forward the original tool result and preserve a tool-pairing rejection, without retrying a different request');
+  {
+    const ws = await connect({ 'x-test-native-ws': '1', 'x-test-reset-ws': '1' });
+    const model = 'GPT/gpt-6.3-astra', input = [{ role: 'developer', content: 'native task budget' }, { role: 'user', content: 'test' }];
+    const body = { model, input, reasoning: { effort: 'disabled', context: 'all_turns' }, service_tier: 'priority' };
+    const before = records.length;
+    await turn(ws, body);
+    assert.equal(resetAttempts, 2);
+    assert.equal(records.length, before + 1);
+    assert.deepEqual(records.at(-1).body.reasoning, body.reasoning);
+    const first = await turn(ws, { ...body, rejectDisabled: true });
+    assert.equal(records.length, before + 3);
+    assert.deepEqual(records.at(-1).body.reasoning, { context: 'all_turns' });
+    assert.deepEqual(records.at(-1).body.input, input);
+    assert.equal(records.at(-1).body.service_tier, 'priority');
+    const next = await turn(ws, { ...body, input: [], previous_response_id: first.response.id, lostContext: true });
+    assert.equal(next.type, 'response.completed');
+    assert.equal(records.length, before + 5);
+    assert.equal(records.at(-1).transport, 'ws');
+    assert.equal(records.at(-1).previous, undefined);
+    assert.deepEqual(records.at(-1).body.input.slice(0,2), input);
+    assert.equal(records.at(-1).body.reasoning.effort, undefined);
+    ws.close();
+  }
   {
     const ws = await connect({ 'x-test-native-ws': '1', 'x-test-temporary-ws': '1' });
     const model = 'GPT/gpt-6-sol', metadata = { [WS_LITE_FIELD]: 'true' };

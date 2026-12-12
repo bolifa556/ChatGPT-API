@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { modelStrengths, applyImageStrengths, canRequestFast } from '../src/model-strength.mjs';
 import { normalizeSettings, overrideKey } from '../src/settings.mjs';
 
+const astra = modelStrengths({ id: 'GPT/gpt-6.3-astra' }).reasoning;
+assert.deepEqual(astra.levels, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent']);
+assert.equal(astra.highest, 'persistent');
+assert.deepEqual(modelStrengths({ id: 'custom', parameters: { properties: { reasoning: { properties: {
+  effort: { enum: ['HIGH','Low'] } } } } } }).reasoning.levels, ['low','high']);
 const current = { id: 'GPT/gpt-image-2.6-sunburst' }, previous = { id: 'GPT/gpt-image-2.5-flare' };
 assert.deepEqual(modelStrengths(current).complexity.levels, ['low', 'medium', 'high']);
 assert.equal(modelStrengths(current).complexity.highest, 'high');

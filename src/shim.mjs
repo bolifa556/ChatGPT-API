@@ -282,8 +282,8 @@ const liteHttpEligible = (gateway, payload, incoming) => isGptModel(gateway.mode
 const responseFinished = type => type === 'response.completed' || type === 'response.incomplete';
 const responseTerminal = type => responseFinished(type) || type === 'response.failed' || type === 'error';
 
-const unsupportedPersistedContext = error => error?.code === 'unsupported_persisted_item_context';
-const missingPreviousResponse = error => error?.code === 'previous_response_not_found' || unsupportedPersistedContext(error) ||
+const unsupportedPersistedContext = error => (error?.code || error?.type) === 'unsupported_persisted_item_context';
+const missingPreviousResponse = error => (error?.code || error?.type) === 'previous_response_not_found' || unsupportedPersistedContext(error) ||
   error?.param === 'previous_response_id' && /invalid|missing|not found|expired/i.test(error.message || '');
 const mentionsConfiguration = error => /\bconfiguration_update\b/i.test(String(error?.param || '') + ' ' + String(error?.message || ''));
 
@@ -316,14 +316,28 @@ async function chatFallback(upstream, payload, gateway, url, incomingHeaders, si
   if (next.statusCode >= 200 && next.statusCode < 300) sources.rememberChat(gateway);
   return { upstream: next, adapted, bytes: body.length };
 }
+// Codex 0.177 sends the persistent task budget as developer messages and
+// uses 'disabled' on the wire. Some gateways accept only named reasoning levels.
+const rejectsDisabled = new Set();
+const nativeDisabled = payload => payload.reasoning?.effort === 'disabled' &&
+  /(?:^|\/)gpt-6\.3-astra$/i.test(payload.model);
+function disabledRejected(payload, error) {
+  return nativeDisabled(payload) && /level ["']?disabled["']? not supported, valid levels:/i.test(error?.message || '');
+}
+function negotiatedEffort(payload, key) {
+  if (!nativeDisabled(payload) || !rejectsDisabled.has(key)) return payload;
+  const { effort, ...reasoning } = payload.reasoning;
+  return { ...payload, reasoning };
+}
+
 async function gatewayHttpRequest(resolved, gateway, url, incomingHeaders, signal, method = 'POST', incoming) {
   const key = sources.transportKey(gateway);
   const start = async nativeLite => {
     const standardOnly = !nativeLite && sources.standardResponsesOnly.has(key);
-    let payload = resolved;
+    let payload = negotiatedEffort(resolved, key);
     if (standardOnly && wantsNativeLite(resolved)) {
       const { [WS_LITE_FIELD]: discarded, ...clientMetadata } = resolved.client_metadata;
-      payload = withoutTurnState({ ...resolved, client_metadata: clientMetadata });
+      payload = withoutTurnState({ ...payload, client_metadata: clientMetadata });
     }
     const adapted = prepareRequest(payload, 'gateway', url.pathname, gateway.metadata, false, gateway,
       { nativeTools: nativeLite, flattenConfiguration: standardOnly });
@@ -346,12 +360,17 @@ async function gatewayHttpRequest(resolved, gateway, url, incomingHeaders, signa
   const mayNegotiate = method === 'POST' && /\/(?:v1\/)?responses$/.test(url.pathname) && !sources.standardResponsesOnly.has(key);
   const nativeLite = mayNegotiate && liteHttpEligible(gateway, resolved, incomingHeaders);
   let result = await start(nativeLite), rejectedBody;
-  if (mayNegotiate && !result.adapted.chat && [400, 422].includes(result.upstream.statusCode) &&
-      (nativeLite || isGptModel(gateway.model) && Array.isArray(resolved.input) && resolved.input.some(item => item?.type === 'configuration_update'))) {
+  if (!result.adapted.chat && [400, 422].includes(result.upstream.statusCode) &&
+      (nativeDisabled(result.adapted.payload) || mayNegotiate && (nativeLite || isGptModel(gateway.model) &&
+        Array.isArray(resolved.input) && resolved.input.some(item => item?.type === 'configuration_update')))) {
     rejectedBody = Buffer.from(await result.upstream.body.arrayBuffer());
     let error;
     try { error = JSON.parse(decodeBody(rejectedBody, result.upstream.headers['content-encoding']).toString('utf8')).error; } catch {}
-    if ((nativeLite || mentionsConfiguration(error)) && nativeValidationFailure(result.upstream.statusCode, error)) {
+    if (disabledRejected(result.adapted.payload, error)) {
+      rejectsDisabled.add(key);
+      result = await start(nativeLite);
+      rejectedBody = undefined;
+    } else if (mayNegotiate && (nativeLite || mentionsConfiguration(error)) && nativeValidationFailure(result.upstream.statusCode, error)) {
       sources.standardResponsesOnly.add(key);
       result = await start(false);
       rejectedBody = undefined;
@@ -799,12 +818,12 @@ if (process.argv.includes('--prepare')) {
         if (value.status !== 499) log('WebSocket error ' + JSON.stringify({ connectionId, failure: errorDetails(e) }));
         send({ ...value, code: value.error.code, message: value.error.message, ...(lane ? { stream_id: lane } : {}) });
       };
-      function rememberGateway(id, body, output, which = 'gateway', { complete = true, connection = null, lane = laneOf(body), gatewayKey, http = false } = {}) {
+      function rememberGateway(id, body, output, which = 'gateway', { complete = true, connection = null, lane = laneOf(body), gatewayKey, wsRetryAt = 0 } = {}) {
         if (!id) return;
         const input = [...body.input, ...(output || [])];
         const defaults = { ...body };
         for (const key of ['input','stream','type','stream_id','previous_response_id','generate']) delete defaults[key];
-        if (!gatewayHistory.set(id, { input, defaults, complete, connection, lane, gatewayKey, http })) {
+        if (!gatewayHistory.set(id, { input, defaults, complete, connection, lane, gatewayKey, wsRetryAt })) {
           responseRoutes.delete(id);
           log('history cache miss reason=capacity route=' + which);
         } else responseRoutes.set(id, which);
@@ -953,7 +972,7 @@ if (process.argv.includes('--prepare')) {
         if (sources.websocketUnavailable(key) || sources.websocketUnavailable(sourceKey) || !websocketEligible(gateway, event)) return null;
         if (existing?.key === key && existing.socket.readyState < WebSocket.CLOSING) return existing;
         const headers = headersFor(requestHeaders(key), 'gateway', gateway.profile);
-        const socket = new WebSocket(gateway.base.replace(/^http/, 'ws') + '/responses' + url.search, { headers, handshakeTimeout: 1500, maxPayload: MAX_REQUEST_BYTES });
+        const socket = new WebSocket(gateway.base.replace(/^http/, 'ws') + '/responses' + url.search, { headers, handshakeTimeout: 3000, maxPayload: MAX_REQUEST_BYTES });
         const entry = { socket, key };
         gatewaySockets.set(lane, entry);
         if (event.generate !== false && !validTurnState(event.client_metadata?.[TURN_STATE_HEADER])) {
@@ -963,7 +982,10 @@ if (process.argv.includes('--prepare')) {
           });
         }
         entry.ready = new Promise(resolve => {
-          const unavailable = () => resolve(false);
+          const unavailable = error => {
+            entry.reset = error?.code === 'ECONNRESET';
+            resolve(false);
+          };
           socket.once('open', () => {
             socket.off('error', unavailable);
             resolve(true);
@@ -991,13 +1013,22 @@ if (process.argv.includes('--prepare')) {
         if (responseFinished(response.type)) {
           const result = pending.output.finish(response.response?.output);
           rememberGateway(id, body, result.output, 'gateway', { complete: pending.complete && (result.complete || pending.interrupted),
-            lane: pending.lane, connection, gatewayKey: key, http: !connection });
+            lane: pending.lane, connection, gatewayKey: key, wsRetryAt: connection ? 0 : pending.wsRetryAt });
         }
       }
 
       async function gatewayNativeResponse(binding, event, previous, context, gateway, pending, raw) {
+        // Only retry an unsent handshake reset. Never replay an ambiguous
+        // disconnect after writing the request, or a quota/rate-limit refusal.
+        if (!await binding.ready && binding.reset && !pending.controller.signal.aborted &&
+            isGptModel(gateway.model) && !pending.reconnected) {
+          pending.reconnected = true;
+          closeGatewaySocket(pending.lane);
+          binding = pending.binding = gatewaySocket(gateway, event, binding.key);
+        }
+        if (!binding || !await binding.ready || pending.controller.signal.aborted) return false;
         const { socket, key } = binding;
-        if (!await binding.ready || socket.readyState !== WebSocket.OPEN || pending.controller.signal.aborted) return false;
+        if (socket.readyState !== WebSocket.OPEN) return false;
         const nativeHistory = isGptModel(gateway.model);
         // Non-GPT adapters may need earlier tool definitions to translate later turns.
         const continuation = nativeHistory && previous?.connection === socket && previous.lane === pending.lane &&
@@ -1007,11 +1038,12 @@ if (process.argv.includes('--prepare')) {
         let wire = !nativeHistory || replay ? { ...context, input: gatewayHistory.materialize(context.input) } : event.model ? event : { ...event, model: context.model };
         if (!nativeHistory || replay) delete wire.previous_response_id;
         // Some native Responses gateways accept string shorthand only on HTTP.
+        if (wire.input == null) wire = { ...wire, input: [] };
         if (typeof wire.input === 'string') wire = { ...wire, input: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: wire.input }] }] };
         wire = await gatewayImageReferences(gatewayRequest(wire, gateway), requestHeaders(key), pending.controller.signal);
         const adapted = prepareRequest(wire, 'gateway', url.pathname, gateway.metadata, false, gateway, { nativeTools: true });
         if (adapted.chat) return false;
-        wire = adapted.payload;
+        wire = negotiatedEffort(adapted.payload, key);
         const adapterEvents = adapted.adapter ? new NonGptEvents(adapted.adapter) : null;
         pending.controller.signal.throwIfAborted();
         const received = on(socket, 'message', { signal: pending.controller.signal, close: ['close'], highWaterMark: 8, lowWaterMark: 2 });
@@ -1026,11 +1058,16 @@ if (process.argv.includes('--prepare')) {
             const incoming = JSON.parse(data);
             if (!accepted && incoming.type === 'error') {
               const error = incoming.error || incoming;
+              if (pending.complete && disabledRejected(wire, error)) {
+                rejectsDisabled.add(key);
+                retryFull = replaceSocket = true;
+                break;
+              }
               if (continuation && pending.complete && missingPreviousResponse(error)) {
                 binding.latestResponseId = null;
                 retryFull = true;
                 // This rejection can be followed immediately by a socket close.
-                replaceSocket = unsupportedPersistedContext(error);
+                replaceSocket = unsupportedPersistedContext(error) || error.type === 'previous_response_not_found';
                 break;
               }
               if (pending.complete && !unsupportedPersistedContext(error) && nativeValidationFailure(incoming.status, error, true)) {
@@ -1103,9 +1140,11 @@ if (process.argv.includes('--prepare')) {
         }
         let context = { ...previous?.defaults, ...event, input: [...(previous?.input || []), ...incoming] };
         if (previous && !event.client_metadata) context = withoutTurnState(context);
-        // Once a chain uses HTTP, the remaining tool rounds can reuse that pool.
-        // A later independent turn can try WebSocket again after a transient error.
-        const binding = previous?.http && previous.gatewayKey === key ? null : gatewaySocket(gateway, event, key);
+        // A transient downgrade must not pin a long tool chain to HTTP.
+        // Carry the original deadline; HTTP completions must not extend it.
+        const retryAt = previous?.gatewayKey === key ? previous.wsRetryAt || 0 : 0;
+        const cooling = retryAt > Date.now();
+        const binding = cooling ? null : gatewaySocket(gateway, event, key);
         // Cache the original desktop format; convert only the outgoing copy.
         if (event.generate === false) {
           // Native clients prewarm WS connections without requesting generation.
@@ -1125,6 +1164,7 @@ if (process.argv.includes('--prepare')) {
           if (binding && await gatewayNativeResponse(binding, event, previous, context, gateway, pending, raw)) return;
           if (controller.signal.aborted) return;
           if (!complete) throw historyMissing();
+          pending.wsRetryAt = cooling ? retryAt : Date.now() + 30000;
           const body = { ...context, input: gatewayHistory.materialize(context.input), stream: true };
           delete body.type; delete body.stream_id; delete body.previous_response_id; delete body.generate;
           const headers = requestHeaders(key);
@@ -1206,7 +1246,7 @@ if (process.argv.includes('--prepare')) {
         // arguments or manufacture assistant text from uncommitted deltas.
         const output = pending.output.finish().output.filter(item => !item.status || item.status === 'completed');
         const response = { ...pending.response, status: 'cancelled', output };
-        rememberGateway(id, pending.body, output, 'gateway', { complete: pending.complete, lane, gatewayKey: pending.key, http: true });
+        rememberGateway(id, pending.body, output, 'gateway', { complete: pending.complete, lane, gatewayKey: pending.key, wsRetryAt: pending.wsRetryAt });
         send({ type: 'response.interrupt.accepted', response_id: id, sequence_number: pending.nextSequence++, ...extra });
         send({ type: 'response.completed', response, sequence_number: pending.nextSequence++, ...extra });
         if (debug) log('gateway WS interrupted response=' + id);

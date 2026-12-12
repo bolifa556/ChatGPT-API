@@ -2,10 +2,10 @@
 import { isGptModel } from './history-compat.mjs';
 export const PROBE_REASONING_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 export const strengthMetadataFields = ['supported_reasoning_levels', 'supported_reasoning_efforts', 'reasoning_efforts',
-  'reasoning_effort_levels', 'thinking', 'thinking_config',
+  'reasoning_effort_levels', 'reasoning_effort', 'reasoning.effort', 'thinking', 'thinking_config',
   'supported_complexity_levels', 'complexity_levels', 'supported_quality_levels', 'quality_levels',
   'reasoning', 'complexity', 'quality', 'parameters', 'parameter_schema'];
-const ranks = { auto: -1, none: 0, off: 0, minimal: 1, low: 2, standard: 2, medium: 3, high: 4, hd: 4, xhigh: 5, max: 6, ultra: 7 };
+const ranks = { auto: -1, none: 0, off: 0, minimal: 1, low: 2, standard: 2, medium: 3, high: 4, hd: 4, xhigh: 5, max: 6, ultra: 7, persistent: 8 };
 export const validStrength = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,31}$/i.test(value);
 export function canRequestFast(model) {
   const id = model?._upstreamId || model?.id || model?.slug || '';
@@ -19,7 +19,8 @@ export function strengthLevels(value, source) {
   if (value === false) return { status: 'unsupported', levels: [], highest: null, source };
   const values = Array.isArray(value) ? value : value?.enum ?? value?.levels ?? value?.supported_levels ?? value?.supported_efforts;
   if (!Array.isArray(values) || values.length > 32) return null;
-  const levels = [...new Set(values.map(item => typeof item === 'string' ? item : item?.effort ?? item?.value ?? item?.level))];
+  const levels = [...new Set(values.map(item => typeof item === 'string' ? item : item?.effort ?? item?.value ?? item?.level)
+    .map(level => typeof level === 'string' ? level.trim().toLowerCase() : level))];
   if (levels.some(level => !validStrength(level))) return null;
   const ordered = levels.every(level => Object.hasOwn(ranks, level.toLowerCase()));
   if (ordered) levels.sort((a, b) => ranks[a.toLowerCase()] - ranks[b.toLowerCase()]);
@@ -33,7 +34,7 @@ function reported(model, kind) {
   for (const object of objects) {
     if (!object || typeof object !== 'object') continue;
     const efforts = kind === 'reasoning' && object.thinking_config?.enabled?.efforts;
-    for (const value of [...keys.map(key => object[key]), kind === 'reasoning' ? object.reasoning?.effort : undefined,
+    for (const value of [...keys.map(key => object[key]), kind === 'reasoning' ? object.reasoning?.effort ?? object.reasoning?.properties?.effort : undefined,
       object[kind], ...(kind === 'reasoning' ? [object.reasoning_effort, object['reasoning.effort'], object.thinking,
         efforts && typeof efforts === 'object' && !Array.isArray(efforts) ? Object.keys(efforts) : efforts] : [])]) {
       const result = strengthLevels(value, 'catalog'); if (result) return result;
@@ -63,8 +64,8 @@ export function modelStrengths(model, official = [], saved = model._probedStreng
   let reasoning = nativeReasoning ? { ...nativeReasoning, source: 'native-catalog' } : declaredReasoning;
   if (!reasoning && !/^vllm\//i.test(id)) {
     const leaf = id.split('/').at(-1).toLowerCase();
-    if (['gpt-6.2-astra', 'gpt-6.2-sol'].includes(leaf)) reasoning = {
-      ...strengthLevels(['low', 'medium', 'high', 'xhigh', 'max', 'ultra'], 'documentation'),
+    if (['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.3-astra'].includes(leaf)) reasoning = {
+      ...strengthLevels(['low', 'medium', 'high', 'xhigh', 'max', 'ultra', ...(leaf === 'gpt-6.3-astra' ? ['persistent'] : [])], 'documentation'),
       sourceUrl: 'https://github.com/openai/codex/blob/main/codex-rs/models-manager/models.json',
     };
     const withNone = ['gpt-6-sol', 'gpt-6-luna', 'gpt-6.1-terra'].includes(leaf);

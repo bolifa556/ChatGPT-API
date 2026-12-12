@@ -4,7 +4,7 @@ import { isGptModel } from './history-compat.mjs';
 import { imageCapabilities } from './image-compat.mjs';
 import { usesChat, chatEndpointUnavailable } from './chat-compat.mjs';
 import { modelStrengths, strengthLevels, PROBE_REASONING_LEVELS } from './model-strength.mjs';
-import { contextKey, rememberContexts } from './model-context.mjs';
+import { officialModels, contextKey, rememberContexts } from './model-context.mjs';
 import { atomicPrivate, overrideKey } from './settings.mjs';
 import { requestWithAbort, releaseResponseBody } from './transport.mjs';
 import { decodedStream, ssePackets } from './sse.mjs';
@@ -98,7 +98,7 @@ async function reasoningProbe(send) {
 
 export async function probeModels(pool, { signal } = {}) {
   const file = path.join(pool.root, 'data/cache/model-contexts.json');
-  const official = read(path.join(pool.root, 'data/cache/catalog-state.json')).official || [];
+  const official = officialModels(pool.root);
   const known = read(path.join(pool.root, 'assets/model-contexts.json'));
   let cache = read(file, { version: 1, entries: {} });
   for (const profile of pool.profiles()) {

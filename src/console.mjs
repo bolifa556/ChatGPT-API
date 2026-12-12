@@ -7,7 +7,7 @@ import { once } from 'node:events';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { GatewaySources } from './gateway-sources.mjs';
 import { readEnvFile, readSettings, publicSettings, saveSettings, settingsRevision, atomicPrivate, overrideKey, redact } from './settings.mjs';
-import { rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
+import { officialModels, rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
 import { imageOnlyModel, imageCapabilities, automaticImageCandidates } from './image-compat.mjs';
 import { modelStrengths } from './model-strength.mjs';
 import { probeModels } from './model-probe.mjs';
@@ -80,7 +80,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
     } catch { return { running: false }; }
   }
   function models(pool) {
-    const official = readJson(path.join(root, 'data/cache/catalog-state.json'), {}).official || [];
+    const official = officialModels(root);
     const known = readJson(path.join(root, 'assets/model-contexts.json'), {});
     const template = readJson(path.join(root, 'assets/model-template.json'), {}).models?.[0] || { context_window: 128000 };
     const capacities = new Map();
@@ -102,6 +102,8 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
       const resolved = applyContext({ ...(native || template) }, record, { override: settings.contextOverrides[key], capacity: settings.modelCapacities[key] });
       return { id: model.id, name: model._upstreamId, providerId: profile.id, providerName: profile.name, overrideKey: key, kind: image.known ? 'image' : 'chat',
         image, strengths: modelStrengths(model, official, record?.strengths, settings.strengthOverrides[key]),
+        ...(settings.strengthOverrides[key] && { detectedStrengths: modelStrengths(model, official, record?.strengths, {}) }),
+        detectedCapacity: record?.capacity || DEFAULT_CONTEXT_WINDOW,
         capacity, capacitySource: settings.modelCapacities[key] ? 'manual' : record?.source || 'unreported', limit: resolved.context_window,
         maxDefaultContextWindow: MAX_DEFAULT_CONTEXT_WINDOW,
         effectivePercent: resolved.effective_context_window_percent ?? 95,

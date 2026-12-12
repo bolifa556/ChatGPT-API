@@ -71,6 +71,14 @@ for (const model of models) {
       features: ['text_unicode_and_whitespace','image_url_and_detail','audio_data','file_data_and_name','multimodal_tool_results','custom_grammar_and_raw_patch','MCP_and_dynamic_namespaces','function_arguments_and_schema','parallel_tool_setting','auto_none_required_named_allowed_tool_choice', ...(structured ? ['structured_output_schema'] : [])] });
   }
 }
+for (const model of ['词元计划/deepseek-flash', 'Qoder/qwen4-max']) {
+  const original = { model, input: [{ type: 'agent_message', author: 'assistant', recipient: 'all',
+    content: [{ type: 'output_text', text: 'Original answer' }] }, { role: 'user', content: 'Continue' }] };
+  const wire = new NonGptAdapter(original).request({ releaseOriginal: true });
+  assert.equal(original.input[0].type, 'agent_message');
+  assert.equal(wire.input[0].type, 'message');
+  assert.deepEqual(chatRequest(wire).messages[0], { role: 'assistant', content: [{ type: 'text', text: 'Original answer' }] });
+}
 const nativeTypes = ['agent_message','local_shell_call','tool_search_call','tool_search_output','web_search_call','image_generation_call','compaction','configuration_update','compaction_trigger','context_compaction'];
 {
   const mcp = label => ({ type: 'mcp', server_label: label, server_url: 'https://' + label + '.invalid/mcp' });
