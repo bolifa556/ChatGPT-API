@@ -51,7 +51,7 @@ export async function readNativeAccount(cli, home, { loadModels = true } = {}) {
   } finally {
     fail(new Error('Native account reader stopped.')); child.stdin.end();
     await new Promise(resolve => {
-      if (child.exitCode !== null || !child.pid) { resolve(); return; }
+      if (child.exitCode !== null || child.signalCode != null || !child.pid) { resolve(); return; }
       const timer = setTimeout(() => { child.kill(); resolve(); }, 1500);
       child.once('exit', () => { clearTimeout(timer); resolve(); });
     });

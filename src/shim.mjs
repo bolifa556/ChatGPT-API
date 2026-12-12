@@ -1332,5 +1332,10 @@ if (process.argv.includes('--prepare')) {
     await routerReady;
     const shutdown = () => closeRouter().then(() => process.exit());
     process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
+    if (process.connected && process.argv.includes('--notify-ready')) {
+      process.send({ buildId, sourceId, mode, entryMode }, () => {
+        if (process.connected) process.disconnect();
+      });
+    }
   }
 }

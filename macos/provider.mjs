@@ -1,5 +1,5 @@
 import fs from 'node:fs';
-import { cleanManagedLogs } from '../src/diagnostics.mjs';
+import { once } from 'node:events';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
@@ -8,7 +8,7 @@ import { Writable } from 'node:stream';
 import { spawn, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { processIdentity, alive, runningClients, requireClosedClient, clientExecutable, nativeCli, officialProxy, startNativeClient } from './platform.mjs';
+import { processIdentity, sameProcess, alive, runningClients, requireClosedClient, clientExecutable, nativeCli, officialProxy, startNativeClient } from './platform.mjs';
 import { hasChatGPTLogin, nativeVersion } from './native.mjs';
 import { repairThreadProviders, restoreThreadProviders } from '../src/repair-thread-providers.mjs';
 import { overlayDesktopState, recoverCurrentDesktopState, restoreDesktopState } from '../src/desktop-state.mjs';
@@ -90,13 +90,25 @@ function buildId(ctx) {
 export async function health(ctx, settings = readSettings(ctx)) {
   try { return await (await fetch('http://127.0.0.1:' + (settings.SHIM_PORT || 8102) + '/healthz', { signal: AbortSignal.timeout(1200) })).json(); } catch { return null; }
 }
+const routers = new Map();
 export async function stopRouter(ctx) {
   const record = readJson(statePath(ctx, 'router'));
-  if (!alive(record)) return;
-  const command = processIdentity(record.pid)?.command || '';
+  const current = record && processIdentity(record.pid);
+  if (!sameProcess(record, current)) return;
+  const command = current.command;
   if (!command.includes(path.join(ctx.root, 'src/shim.mjs'))) throw new Error('Recorded PID is not this provider router.');
-  process.kill(record.pid, 'SIGTERM');
-  for (let i = 0; i < 50 && alive(record); i++) await delay(100);
+  try { process.kill(record.pid, 'SIGTERM'); }
+  catch (error) { if (error.code !== 'ESRCH') throw error; }
+  const child = routers.get(record.pid);
+  if (child) {
+    child.ref();
+    try { await once(child, 'exit', { signal: AbortSignal.timeout(5000) }); }
+    catch (error) { if (error.name !== 'AbortError') throw error; }
+    finally { child.unref(); }
+  } else {
+    // Only a router inherited from another process needs a PID check.
+    for (let i = 0; i < 50 && alive(record); i++) await delay(100);
+  }
   if (alive(record)) throw new Error('Router has not finished stopping.');
   atomic(statePath(ctx, 'router'), null);
 }
@@ -125,7 +137,7 @@ async function prepare(ctx, settings, selection) {
   }
   const env = { ...process.env, CHATGPT_API_ROOT: ctx.root, CODEX_HOME: ctx.home, CHATGPT_API_ENV_PATH: envPath, CHATGPT_SHIM_PORT: String(settings.SHIM_PORT) };
   delete env.CHATGPT_GATEWAY_BASE;
-  const result = await run(ctx.node, [path.join(ctx.root, 'src/shim.mjs'), '--prepare', '--cached'], { env, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
+  const result = await run(ctx.node, [path.join(ctx.root, 'src/shim.mjs'), '--prepare', '--cached', '--launcher'], { env, timeout: 30000, maxBuffer: 2 * 1024 * 1024 });
   const prepared = JSON.parse(result.stdout);
   if (prepared.refreshOnStart) atomic(statePath(ctx, 'route-state'), { version: 2, ...selection, refreshOnStart: true });
   return { env, prepared };
@@ -153,22 +165,44 @@ export async function ensureRouter(ctx, refresh = false, selection) {
       return existing;
     }
     const { env, prepared } = await prepare(ctx, settings, selection);
-    cleanManagedLogs(ctx.root);
     const logPath = path.join(ctx.data, 'logs', 'provider-start.log'); fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
     const log = fs.openSync(logPath, 'w', 0o600);
-    const child = spawn(ctx.node, [path.join(ctx.root, 'src/shim.mjs')], { env, cwd: ctx.root, detached: true, stdio: ['ignore', log, log] });
-    fs.closeSync(log);
-    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
-    const identity = processIdentity(child.pid); child.unref();
-    if (!identity) throw new Error('Router exited during startup. See data/logs/provider-start.log.');
-    atomic(statePath(ctx, 'router'), identity);
-    for (let i = 0; i < 60; i++) {
-      const ready = await health(ctx, settings);
-      if (ready?.buildId === buildId(ctx) && ready.sourceId === expectedSource && ready.mode === selection.mode && ready.entryMode === selection.entryMode) return prepared;
-      if (!alive(identity)) break;
-      await delay(100);
+    let child;
+    try {
+      child = spawn(ctx.node, [path.join(ctx.root, 'src/shim.mjs'), '--notify-ready'],
+        { env, cwd: ctx.root, detached: true, stdio: ['ignore', log, log, 'ipc'] });
+    } finally { fs.closeSync(log); }
+    await once(child, 'spawn');
+    const identity = processIdentity(child.pid);
+    if (!identity) {
+      child.kill();
+      throw new Error('Router exited during startup. See data/logs/provider-start.log.');
     }
-    await stopRouter(ctx); throw new Error('Router did not become ready. See data/logs/provider-start.log.');
+    routers.set(child.pid, child);
+    child.once('exit', () => routers.delete(child.pid));
+    try {
+      atomic(statePath(ctx, 'router'), identity);
+      const ready = await new Promise(resolve => {
+        const finish = value => {
+          clearTimeout(timer);
+          child.off('message', finish);
+          child.off('exit', exited);
+          resolve(value);
+        };
+        const exited = () => finish(null);
+        const timer = setTimeout(exited, 6000);
+        child.once('message', finish);
+        child.once('exit', exited);
+      });
+      if (ready?.buildId !== buildId(ctx) || ready.sourceId !== expectedSource ||
+          ready.mode !== selection.mode || ready.entryMode !== selection.entryMode)
+        throw new Error('Router did not become ready. See data/logs/provider-start.log.');
+      child.unref();
+      return prepared;
+    } catch (error) {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      throw error;
+    }
   });
 }
 function rootString(text, key) {
@@ -322,7 +356,7 @@ export async function launchEntry(ctx, entryMode, args = [], options = {}) {
   try {
     if (options.waitForClient) await options.waitForClient(child);
     else {
-      if (child.exitCode === null) await new Promise(resolve => child.once('exit', resolve));
+      if (child.exitCode === null && child.signalCode == null) await once(child, 'exit');
       if (child.exitCode) throw new Error('The native client exited with status ' + child.exitCode + '.');
     }
   } finally {

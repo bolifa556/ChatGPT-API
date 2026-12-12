@@ -37,7 +37,8 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   cleanManagedLogs(root);
   let env = readEnvFile(path.join(root, 'data/.env'));
   let measuring = false, pendingCatalog, available, installing = false;
-  let version = readJson(path.join(root, 'package.json'), { version: '3.1.5' }).version;
+  const runningVersion = readJson(path.join(root, 'package.json'), { version: '3.1.5' }).version;
+  let version = runningVersion;
   const build = crypto.createHash('sha256');
   for (const file of ['src/console.mjs', 'src/update.mjs', 'src/model-probe.mjs', 'src/model-context.mjs', 'src/model-strength.mjs', 'src/settings.mjs', 'src/transport.mjs', 'assets/console/index.html', 'assets/console/console.js', 'assets/console/console.css']) {
     build.update(fs.readFileSync(path.join(moduleRoot, file)));
@@ -162,7 +163,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
         }
         if (req.method === 'GET' && url.pathname === '/api/ping') {
           if (url.searchParams.has('opening') && !views.size) idle(BROWSER_OPEN_MS);
-          return json(res, 200, { service: 'chatgpt-api-console', version, identity, buildId });
+          return json(res, 200, { service: 'chatgpt-api-console', version: runningVersion, identity, buildId });
         }
         if (req.method === 'GET' && url.pathname === '/api/state') {
           if (url.searchParams.has('ready')) await Promise.all([pendingCatalog, refresh]);
@@ -226,7 +227,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           clearTimeout(idleTimer);
           try {
             const update = available;
-            await installUpdate(root, update);
+            await installUpdate(root, update, version);
             version = update.version;
             available = null;
             return json(res, 200, { version });

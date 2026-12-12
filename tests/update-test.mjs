@@ -1,3 +1,4 @@
+import { dispatch } from '../macos/dmg/gui.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -59,6 +60,55 @@ try {
   assert.equal(read('src/shim.mjs'), 'new');
   assert.equal(read('data/providers.json'), 'preserve');
   assert.equal(read('src/local.txt'), 'extra');
+  // An older signed bundle must load the new entry and provider without rewriting itself.
+  const resources = path.join(root, 'Launcher.app/Contents/Resources');
+  const build = JSON.stringify({ version: '3.2.9', manifestSHA256: 'original' });
+  write(path.join(resources, 'dmg-build.json'), build);
+  Object.assign(manifest, { platform: 'darwin-arm64', product: 'chatgpt-apionly-provider' });
+  manifest.files.pop();
+  for (const [name, content] of Object.entries({
+    'runtime/node': 'runtime', 'macos/native.mjs': 'native', 'macos/platform.mjs': 'platform',
+    'macos/provider.mjs': 'export const version = "new provider";',
+    'macos/dmg/gui.mjs': `import { version } from '../provider.mjs';
+      export class Cancelled extends Error {}
+      export function launchInstalled(root, args, updated) {
+        if (args.includes('--cancel')) throw new Cancelled();
+        return { root, args, updated, version };
+      }`,
+  })) {
+    write(path.join(bundle, 'payload', name), content);
+    manifest.files.push({ path: name, bytes: content.length, sha256: digest(content), mode: name === 'runtime/node' ? 0o755 : 0o644 });
+  }
+  write(path.join(root, 'package.json'), JSON.stringify({ version: '3.2.9' }));
+  assert.throws(() => replace(manifest.files.slice(0, -1)), /校验/);
+  assert.equal(JSON.parse(read('package.json')).version, '3.2.9');
+  const runtime = manifest.files.find(file => file.path === 'runtime/node');
+  runtime.mode = 0o644;
+  assert.throws(() => replace(manifest.files), /校验/);
+  runtime.mode = 0o755;
+  write(path.join(root, 'macos/provider.mjs'), 'old provider');
+  fs.renameSync = (from, to) => {
+    if (to === path.join(root, 'package.json') && path.basename(from).startsWith('new-')) {
+      assert.equal(JSON.parse(read('package.json')).version, '3.2.9');
+      throw Error('locked');
+    }
+    return rename(from, to);
+  };
+  assert.throws(() => replace(manifest.files), /无法替换/);
+  fs.renameSync = rename;
+  assert.equal(read('macos/provider.mjs'), 'old provider');
+  assert(!fs.existsSync(path.join(root, 'macos/dmg/gui.mjs')));
+  replace(manifest.files);
+  for (const mode of ['official', 'api', 'apionly', 'console']) {
+    const args = ['--entry', mode, '--configure'];
+    assert.deepEqual(await dispatch(resources, root, args), { root, args, updated: false, version: 'new provider' });
+  }
+  await dispatch(resources, root, ['--cancel']);
+  assert.equal(read('data/providers.json'), 'preserve');
+  assert.equal(fs.readFileSync(path.join(resources, 'dmg-build.json'), 'utf8'), build);
+  fs.unlinkSync(path.join(root, 'macos/dmg/gui.mjs'));
+  await assert.rejects(dispatch(resources, root, []), /不完整/);
+  assert.equal(JSON.parse(read('package.json')).version, '3.2.10');
   console.log('Update selection, integrity, rollback and preservation passed');
 } finally {
   fs.renameSync = rename;

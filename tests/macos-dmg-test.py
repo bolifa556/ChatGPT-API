@@ -100,6 +100,7 @@ def validate_app(volume, entry, name):
     expected = {entry['path'] for entry in manifest['files']}
     actual = {file.relative_to(release / 'payload').as_posix() for file in (release / 'payload').rglob('*') if file.is_file()}
     assert expected == actual
+    assert (release / "payload/macos/dmg/gui.mjs").read_bytes() == (resources / "gui.mjs").read_bytes()
     for entry in manifest['files']:
         file = release / 'payload' / entry['path']
         assert not file.is_symlink() and digest(file) == entry['sha256']

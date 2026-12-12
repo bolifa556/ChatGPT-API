@@ -66,19 +66,26 @@ export function replaceProgram(root, release, stage, version, target = platform)
     if (name === 'package.json' && JSON.parse(bytes).version !== version) throw new Error(invalid);
     const old = fs.lstatSync(dest, { throwIfNoEntry: false });
     if (old && !old.isFile()) throw new Error(invalid);
-    if (old?.size === bytes.length && hash(fs.readFileSync(dest)) === entry.sha256) continue;
+    if (target === 'darwin-arm64' && name === 'runtime/node' && entry.mode !== 0o755) throw new Error(invalid);
+    const needsExec = target === 'darwin-arm64' && entry.mode === 0o755 && !(old?.mode & 0o100);
+    if (!needsExec && old?.size === bytes.length && hash(fs.readFileSync(dest)) === entry.sha256) continue;
     const temp = path.join(stage, 'new-' + changes.length);
     fs.writeFileSync(temp, bytes, { flag: 'wx', mode: entry.mode === 493 ? 0o755 : 0o644 });
     changes.push({ dest, temp, backup: old && path.join(stage, 'old-' + changes.length), name });
   }
   for (const required of ['package.json', 'src/shim.mjs', 'src/console.mjs', 'assets/console/index.html',
     target === 'win-x64' ? 'runtime/node.exe' : 'runtime/node']) if (!seen.has(required)) throw new Error(invalid);
+  if (target === 'darwin-arm64' && ['macos/dmg/gui.mjs', 'macos/provider.mjs', 'macos/native.mjs', 'macos/platform.mjs'].some(name => !seen.has(name))) throw new Error(invalid);
   // Commit the version last. Only files listed in the verified payload participate.
   const applied = [];
   try {
     for (const item of changes.sort((a,b) => Number(a.name === 'package.json') - Number(b.name === 'package.json'))) {
       fs.mkdirSync(path.dirname(item.dest), { recursive: true });
-      if (item.backup) fs.renameSync(item.dest, item.backup);
+      if (item.backup) {
+        // Preserve the existing path until the new file is atomically renamed over it.
+        if (target === 'darwin-arm64') fs.linkSync(item.dest, item.backup);
+        else fs.renameSync(item.dest, item.backup);
+      }
       applied.push(item);
       fs.renameSync(item.temp, item.dest);
     }
@@ -95,7 +102,7 @@ export function replaceProgram(root, release, stage, version, target = platform)
   }
 }
 
-export async function installUpdate(root, update) {
+export async function installUpdate(root, update, currentVersion) {
   const stage = fs.mkdtempSync(path.join(root, '.update-'));
   const archive = path.join(stage, update.name);
   let mounted, retain = false;
@@ -124,7 +131,15 @@ export async function installUpdate(root, update) {
       run(tar, ['-xf', archive, '-C', stage]);
       bundle = archive.replace(/\.(zip|tar\.gz)$/, '');
     }
-    replaceProgram(root, bundle, stage, update.version);
+    const commit = () => {
+      if (currentVersion && read(path.join(root, 'package.json')).version !== currentVersion)
+        throw new Error('版本已变化，请重新打开控制台。');
+      replaceProgram(root, bundle, stage, update.version);
+    };
+    if (process.platform === 'darwin') {
+      const { context, withLaunchLock } = await import('../macos/provider.mjs');
+      await withLaunchLock(context(root), commit);
+    } else commit();
   } catch (error) {
     retain = error.retain;
     if (error.cmd) throw new Error('无法解压安装包，请检查剩余空间和系统解压工具。');

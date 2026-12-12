@@ -140,7 +140,9 @@ export async function prepareInstallation(releaseArg, destinationArg) {
   const installedVersion = provider.readJson(path.join(destination, 'package.json'))?.version;
   const bundledVersion = JSON.parse(manifestBytes).version;
   const newer = installedVersion && installedVersion.localeCompare(bundledVersion, 'en', { numeric: true }) > 0;
-  if ((newer || previous?.manifestHash === manifestHash) && fs.existsSync(ctx.node) && fs.existsSync(path.join(destination, 'macos/provider.mjs'))) {
+  if ((newer || (installedVersion === bundledVersion && previous?.manifestHash === manifestHash)) &&
+      fs.existsSync(path.join(destination, 'macos/dmg/gui.mjs')) && fs.existsSync(ctx.node) &&
+      fs.existsSync(path.join(destination, 'macos/provider.mjs'))) {
     return { ctx, provider, updated: false };
   }
   provider.requireClosedClient();
@@ -203,29 +205,51 @@ export async function configureProvider(ctx, provider, values) {
     }
   }
 }
-export async function main(args = process.argv.slice(2)) {
-  if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('This app requires an Apple Silicon Mac.');
+// The signed app stays in place. Only its installer is needed on first run.
+export async function dispatch(resources, root, args) {
+  const build = JSON.parse(fs.readFileSync(path.join(resources, 'dmg-build.json'), 'utf8'));
+  const gui = path.join(root, 'macos/dmg/gui.mjs');
+  let version, updated = false;
+  try { version = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8')).version; } catch {}
+  const order = version ? version.localeCompare(build.version, 'en', { numeric: true }) : -1;
+  let ready = order > 0;
+  if (order === 0) {
+    try {
+      const marker = JSON.parse(fs.readFileSync(path.join(root, 'data/state/dmg-package.json'), 'utf8'));
+      ready = marker.manifestHash === build.manifestSHA256;
+    } catch {}
+  }
+  if (!ready || !fs.existsSync(gui) || !fs.existsSync(path.join(root, 'runtime/node')) ||
+      !fs.existsSync(path.join(root, 'macos/provider.mjs'))) {
+    if (order > 0) throw new Error('已安装的新版启动器文件不完整，请用最新的 DMG 重新安装。');
+    ({ updated } = await prepareInstallation(path.join(resources, 'release'), root));
+  }
+  const current = await import(pathToFileURL(gui).href);
+  try { return await current.launchInstalled(root, args, updated); }
+  catch (error) { if (!(error instanceof current.Cancelled)) throw error; }
+}
+
+export async function launchInstalled(root, args, updated) {
+  process.env.CHATGPT_API_ROOT = root;
   const selected = entryArguments(args); args = selected.args;
-  const resources = path.dirname(fileURLToPath(import.meta.url));
-  const installed = await prepareInstallation(path.join(resources, 'release'), defaultInstallDirectory());
-  const { ctx, provider } = installed;
-  process.env.CHATGPT_API_ROOT = ctx.root;
   if (selected.entryMode === 'console') {
     // Finder's app process finishes after dispatching the installed helper.
     // The browser page owns the helper's lifetime outside the .app bundle.
-    const console = spawn(ctx.node, [path.join(ctx.root, 'src/console.mjs')], { detached: true, stdio: 'ignore' });
+    const console = spawn(path.join(root, 'runtime/node'), [path.join(root, 'src/console.mjs')], { detached: true, stdio: 'ignore' });
     await once(console, 'spawn');
     console.unref();
     return;
   }
-  const current = provider.userSettings(ctx);
-  if (selected.entryMode !== 'official' && (!current.BASE_URL || !current.API_KEY || args.includes('--configure'))) {
-    if (!installed.updated && !args.includes('--configure')) {
+  const provider = await import('../provider.mjs');
+  const ctx = provider.context(root);
+  const current = selected.entryMode === 'official' ? null : provider.userSettings(ctx);
+  if (current && (!current.BASE_URL || !current.API_KEY || args.includes('--configure'))) {
+    if (!updated && !args.includes('--configure')) {
       const { requireApiConfiguration } = await import(pathToFileURL(path.join(ctx.root, 'src/settings.mjs')).href);
       requireApiConfiguration(ctx.root);
     }
     provider.requireClosedClient();
-    const values = await requestInstallationSettings(current, dialog, installed.updated);
+    const values = await requestInstallationSettings(current, dialog, updated);
     await configureProvider(ctx, provider, values);
     if (values.skip) {
       await dialog({ kind: 'info', title: '安装完成', message: '程序已安装。可稍后打开 ChatGPT API 控制台添加 API；官方入口不需要 API 配置。' });
@@ -237,7 +261,12 @@ export async function main(args = process.argv.slice(2)) {
   });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  main().catch(async error => {
+  const resources = path.dirname(fileURLToPath(import.meta.url));
+  const start = async () => {
+    if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('This app requires an Apple Silicon Mac.');
+    return dispatch(resources, defaultInstallDirectory(), process.argv.slice(2));
+  };
+  start().catch(async error => {
     if (error instanceof Cancelled) return;
     let message = error.message || String(error);
     try {

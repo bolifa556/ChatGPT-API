@@ -162,7 +162,7 @@ def build(args):
         if manifest['version'] != version:
             raise RuntimeError('Provider version does not match package.json.')
         current = {entry['path']: entry['sha256'] for entry in manifest['files']}
-        for relative in ['macos/provider.mjs', 'macos/platform.mjs', 'macos/native.mjs', 'macos/install.mjs',
+        for relative in ['macos/dmg/gui.mjs', 'macos/provider.mjs', 'macos/platform.mjs', 'macos/native.mjs', 'macos/install.mjs',
                          'src/shim.mjs', 'src/repair-thread-providers.mjs']:
             if current.get(relative) != digest(ROOT / relative):
                 raise RuntimeError('Provider archive does not contain the current three-entry launcher: ' + relative)
