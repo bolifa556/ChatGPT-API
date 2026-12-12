@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = [('official', 'chatgpt-official', 'chatgpt-official'), ('api', 'chatgpt-api', 'chatgpt-api'),
@@ -171,9 +172,16 @@ def build(args):
         (stage / 'Applications').symlink_to('/Applications', target_is_directory=True)
         shutil.copyfile(ROOT / 'docs/macos-dmg-readme.md', stage / 'README.txt')
         if native:
-            partial = work / 'distribution.dmg'
-            run(['/usr/bin/hdiutil', 'create', '-srcfolder', stage, '-volname', 'chatgpt-apionly ' + version,
-                 '-fs', 'HFS+', '-format', 'UDZO', partial])
+            for attempt in range(3):
+                partial = work / f'distribution-{attempt}.dmg'
+                try:
+                    run(['/usr/bin/hdiutil', 'create', '-srcfolder', stage, '-volname', 'chatgpt-apionly ' + version,
+                         '-fs', 'HFS+', '-format', 'UDZO', partial])
+                    break
+                except RuntimeError as error:
+                    if 'Resource busy' not in str(error) or attempt == 2:
+                        raise
+                    time.sleep(3 * (attempt + 1))
             run(['/usr/bin/hdiutil', 'verify', partial])
         else:
             raw = work / 'volume.hfs'
