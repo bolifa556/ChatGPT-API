@@ -36,7 +36,9 @@
 
 历史通道由启动器自动兼容，不提供手动选择。三个入口运行期间使用同一通道；旧对话的头部、持久化通道设置和 SQLite 索引仅在运行期间临时匹配，退出后恢复原值。消息、工具记录、ID、项目和原生设置不随之改写。恢复日志位于适配层 `data/state/thread-provider-compatibility.json`，恢复完成即删除；旧 `officialProvider` 配置被忽略。
 
-“思考强度”优先读取模型目录的能力声明，支持 `supported_reasoning_levels`、`reasoning_effort_levels`、`thinking.levels`、`thinking_config.enabled.efforts` 等格式。GPT 模型沿用官方档位。其他新增聊天模型缺少声明时，进行一次参数校验，从模型明确返回的支持列表中保留 `low`、`medium`、`high`、`xhigh`、`max`，排除别名说明。通用 JSON 枚举错误或接受了无效值的接口标为“无法检测”。旧版生成探查的缓存会升级校验一次，之后复用最终结果。`strengthOverrides` 按 `[来源ID, 原始模型ID]` 保存用户编辑的 `reasoning`、`complexity`、`quality` 档位列表，客户端菜单使用同一份结果。校验只在控制台保存新来源或手动刷新时执行。
+刷新目录时只检查思考档位，不探测容量。GPT 沿用官方档位。其他聊天模型缺少档位声明时，用短输入分别请求 low、medium、high、xhigh、max。五档均通过时再用无效档位核对，避免把忽略参数的接口当成全档支持。只保留最终结果，图片模型不做生成测试。
+
+`strengthOverrides` 按 `[来源ID, 原始模型ID]` 保存用户编辑的 `reasoning`、`complexity`、`quality` 档位列表，客户端菜单使用同一份结果。校验只在控制台保存新来源或手动刷新时执行。
 
 图片的 `complexity`（思考）与 `quality`（画质）独立保存。`imageStrengths` 的键同样为 `[来源ID, 原始模型ID]`，例如 `{ "[\"default\",\"gpt-image-2.6-sunburst\"]": { "complexity": "low", "quality": "high" } }`。未选择时自动使用当前可确认的最高档位；无法确定最高档位时使用模型默认。自定义原生生图请求会替换原模型自带的默认强度，未知或不支持的 `complexity` 不发送；原生请求的画质为 `auto` 或未指定时才使用控制台设置，显式画质优先。已确认不支持的请求档位在发送前报 400。上游实际回报的画质原样保留，不伪造为所选档位、不添加降档错误，也不再次生成。普通聊天的思考设置不变。
 
@@ -75,9 +77,9 @@ Windows / macOS 的旧 URL / Key 配置窗口仍可用；明确修改时同步�
 
 ## 上下文
 
-容量按真实 API URL 和原始模型 ID 缓存，优先采用模型元数据、已核对规格和原生最大容量。无法确认时，容量和初始配置统一设为 262K，可在控制台修改。详见 [上下文](model-context.md)。
+容量按真实 API URL 和原始模型 ID 缓存，新增模型默认容量 1,000K，初始配置 500K，可在控制台修改。详见 [上下文](model-context.md)。
 
-`contextOverrides` 保存用户填写的配置窗口，`modelCapacities` 保存用户编辑的已知容量。窗口按填写值生效，可以高于已知容量。缺少手动配置时使用已知或探查容量，未确认时使用 262,000。旧 `contextLimit` 字段在读取时忽略，保存时移除。客户端通常显示配置窗口的 95%。
+`contextOverrides` 保存用户填写的配置窗口，`modelCapacities` 保存用户编辑的已知容量。窗口按填写值生效，可以高于已知容量。缺少手动配置时使用已知或探查容量，新模型默认配置 500,000。旧 `contextLimit` 字段在读取时忽略，保存时移除。客户端通常显示配置窗口的 95%。
 
 ## 认证与工具
 

@@ -90,3 +90,5 @@ main{margin-left:218px;min-height:100vh}.topbar{height:65px;border-bottom:1px so
 @keyframes updating{to{transform:rotate(360deg)}}
 @media(prefers-reduced-motion:reduce){#check-update:disabled svg{animation:none}}
 .source-error:empty { display: none; }
+.measure{border:0;background:transparent;padding:2px 4px;color:var(--muted);font:inherit;font-size:12px;white-space:nowrap;border-radius:5px}
+.measure:hover:not(:disabled){background:var(--soft);color:var(--accent)}

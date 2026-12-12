@@ -81,7 +81,6 @@ async function main() {
     atomicPrivate(status, state);
   };
   report({});
-  atomicPrivate(path.join(root, 'data/state/native-quota.json'), { session, entryMode, ready: false, phase: entryMode === 'official' ? 'disabled' : 'waiting', startedAt });
   const args = process.env.CODEX_ELECTRON_USER_DATA_PATH ? ['--user-data-dir=' + path.resolve(process.env.CODEX_ELECTRON_USER_DATA_PATH)] : [];
   try {
     const router = await import('./shim.mjs');

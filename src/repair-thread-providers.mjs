@@ -311,15 +311,16 @@ export async function repairThreadProviders({ home, root, provider = 'chatgpt_ap
       db = openDatabase(file, dryRun);
       if (!db) continue;
       if (!dryRun) db.exec('BEGIN IMMEDIATE');
-      const rows = db.prepare('SELECT id, model_provider FROM threads WHERE model_provider IS NOT ?').all(provider)
-        .filter(row => typeof row.id === 'string' && row.id);
+      const eligible = "model_provider IS NOT ? AND typeof(id) = 'text' AND id <> ''";
+      const rows = db.prepare('SELECT id, model_provider FROM threads WHERE ' + eligible).all(provider);
       if (!rows.length) continue;
       const database = { file, rows };
       if (!dryRun) {
         atomicPrivate(journal, { ...state, databases: [...state.databases, database] }, { durable: true });
         journaled = true;
-        const update = db.prepare('UPDATE threads SET model_provider = ? WHERE id = ? AND model_provider IS ?');
-        for (const row of rows) update.run(provider, row.id, row.model_provider);
+        // BEGIN IMMEDIATE protects the exact set recorded in the recovery journal.
+        const update = db.prepare('UPDATE threads SET model_provider = ? WHERE ' + eligible).run(provider, provider);
+        if (update.changes !== rows.length) throw new Error('Could not apply the complete conversation routing snapshot.');
         db.exec('COMMIT');
         state.databases.push(database);
       }
@@ -348,6 +349,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     if (command === 'begin' && ['--desktop', '--desktop-repair'].includes(flags)) {
       const { overlayDesktopState, recoverCurrentDesktopState } = await import('./desktop-state.mjs');
       (flags === '--desktop' ? overlayDesktopState : recoverCurrentDesktopState)({ home, root });
+    }
+    if (command === 'restore' && flags === '--desktop') {
+      const { restoreDesktopState } = await import('./desktop-state.mjs');
+      restoreDesktopState({ home, root });
     }
     const result = command === 'restore' ? await restoreThreadProviders({ home, root })
       : command === 'begin' ? await repairThreadProviders({ home, root }) : (() => { throw new Error('Expected begin/restore, CODEX_HOME and adapter root.'); })();

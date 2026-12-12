@@ -134,8 +134,13 @@ const count = value => Number.isSafeInteger(value) && value >= 0;
 export function nativeUsage(usage) {
   if (usage == null) return usage;
   if (!count(usage.input_tokens) || !count(usage.output_tokens)) return undefined;
-  const total = count(usage.total_tokens) ? usage.total_tokens : usage.input_tokens + usage.output_tokens;
+  const sum = usage.input_tokens + usage.output_tokens;
+  let total = count(usage.total_tokens) ? usage.total_tokens : sum;
   if (!count(total)) return undefined;
+  // An OpenAI cache hit is a subset of the input. Some gateways include
+  // it twice in total_tokens, which Codex uses to trigger auto-compaction.
+  const cached = usage.input_tokens_details?.cached_tokens;
+  if (total > sum && count(cached) && cached <= usage.input_tokens && total - sum === cached) total = sum;
   const invalidInput = usage.input_tokens_details != null && !count(usage.input_tokens_details.cached_tokens);
   const invalidOutput = usage.output_tokens_details != null && !count(usage.output_tokens_details.reasoning_tokens);
   const writeTokens = usage.input_tokens_details?.cache_write_tokens;

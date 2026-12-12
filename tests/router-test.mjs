@@ -92,6 +92,13 @@ try{
  r=await request(base,'Other/test-model');assert.equal(r.body.peer,'gateway');assert.equal(records.at(-1).headers.authorization,'Bearer mock-gateway');assert.equal(records.at(-1).headers['chatgpt-account-id'],undefined);results.push('Gateway HTTP uses configured URL/key and removes account headers');
  r=await request(base,'Other/test-model',{test_tool_output:true,tools:[{type:'custom',name:'exec',format:{type:'text'}}]});assert.equal(r.body.output[0].type,'custom_tool_call');assert.equal(r.body.output[0].name,'exec');assert.equal(r.body.output[0].input,'text("中文");');assert.equal(r.body.output[0].id,'ctc_jsoncall');results.push('Non-stream JSON tool responses restored to native desktop format');
  const count=records.length;r=await request(base,'gpt-unknown');assert.equal(r.status,400);assert.equal(records.length,count);results.push('Unknown models are rejected without forwarding');
+ const checkpoint = {type:'compaction',id:'cmp_history',encrypted_content:'checkpoint-secret'};
+ const readable = {type:'message',role:'user',content:[{type:'input_text',text:'continue the table'}]};
+ const resumed = [checkpoint,{type:'item_reference',id:checkpoint.id},readable];
+ r=await request(base,'Other/test-model',{input:resumed});
+ assert.equal(r.status,200);assert.deepEqual(records.at(-1).body.input,[readable]);
+ await request(base,'gpt-6-sol',{input:resumed});assert.deepEqual(records.at(-1).body.input,resumed);
+ results.push('Switching away from GPT preserves readable messages and switching back retains the native checkpoint');
  const compactCount=records.length;
  r=await request(base,'Other/test-model',{input:[{type:'compaction_trigger'}]});assert.equal(r.status,400);assert.equal(r.body.error.code,'incompatible_compaction_provider');
  await assert.rejects(websocket(base,'Other/test-model',{},[{type:'compaction_trigger'}]),/native text-compaction provider repair/);
@@ -106,6 +113,10 @@ try{
  const oldConnects=connects;await websocket(base,'gpt-6-sol',{authorization:'Bearer mock-gateway'});assert(connects>oldConnects);const wsRecord=records.find(x=>x.transport==='ws');assert.equal(wsRecord.event.model,'gpt-6-sol');assert.equal(wsRecord.headers.authorization,'Bearer mock-official');results.push('First WebSocket frame retained; official uses proxy; legacy provider uses local OAuth');
  const events=await websocket(base,'Other/test-model',{authorization:'Bearer mock-client-token','chatgpt-account-id':'client-account'});assert(events.some(e=>e.delta==='测试通过'));assert.equal(records.at(-1).headers['chatgpt-account-id'],undefined);assert.equal(records.at(-1).transport,'ws');
  results.push('Custom Responses model uses upstream WebSocket, with Unicode and stream IDs');
+ await websocket(base,'Other/test-model',{},resumed);
+ assert.deepEqual(records.at(-1).event.input,[readable]);
+ await websocket(base,'gpt-6-sol',{},resumed);
+ assert.deepEqual(records.at(-1).event.input,resumed);
  const beforeUnsupported = records.length;
  await websocket(base,'GPT/gpt-6-sol');
  assert.deepEqual(records.slice(beforeUnsupported).map(x=>x.transport),['ws','http']);
@@ -129,9 +140,14 @@ try{
   const ws=new WebSocket(base.replace('http:','ws:')+'/v1/responses');let step=0;
   const models=['gpt-6-sol','Other/test-model','gpt-6-sol','GPT/gpt-6-sol'];
   const timer=setTimeout(()=>{ws.terminate();reject(Error('Cross-route WS timeout'))},8000);
-  ws.on('error',reject);ws.on('open',()=>ws.send(JSON.stringify({type:'response.create',model:models[0],input:[{role:'user',content:'Retain CROSS_ROUTE_739'}]})));
+  ws.on('error',reject);ws.on('open',()=>ws.send(JSON.stringify({type:'response.create',model:models[0],input:[checkpoint,{role:'user',content:'Retain CROSS_ROUTE_739'}]})));
   ws.on('message',data=>{try{const e=JSON.parse(data);if(e.type==='error')throw Error(e.message);if(e.type!=='response.completed')return;
-   if(step){const rec=records.at(-1),body=rec.body||rec.event;assert(!body.previous_response_id);assert(body.input.some(x=>x.content==='Retain CROSS_ROUTE_739'));}
+   if(step){
+    const rec=records.at(-1),body=rec.body||rec.event;
+    assert(!body.previous_response_id);assert(body.input.some(x=>x.content==='Retain CROSS_ROUTE_739'));
+    if(step===1)assert(!JSON.stringify(body.input).includes(checkpoint.encrypted_content));
+    else assert.deepEqual(body.input[0],checkpoint);
+   }
    step++;if(step===models.length){clearTimeout(timer);ws.close();resolve();return}
    ws.send(JSON.stringify({type:'response.create',model:models[step],previous_response_id:e.response.id,input:[{role:'user',content:'Continue '+step}]}));
   }catch(e){clearTimeout(timer);ws.terminate();reject(e)}});

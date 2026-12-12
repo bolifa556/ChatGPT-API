@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-export const DEFAULT_CONTEXT_WINDOW = 262000;
+export const DEFAULT_CONTEXT_WINDOW = 1000000;
 export const MAX_DEFAULT_CONTEXT_WINDOW = 500000;
 export const contextFields = ['context_window', 'max_context_window', 'context_length', 'max_model_len',
   'max_input_tokens', 'max_input_length', 'max_sequence_length', 'max_context_length', 'max_context_tokens', 'contextWindow', 'maxContextWindow', 'inputTokenLimit', 'max_position_embeddings', 'input_token_limit', 'limits', 'model_info', 'architecture', 'top_provider'];
@@ -44,38 +44,18 @@ export function contextKey(base, id) {
   url.pathname = url.pathname.replace(/\/+$/, '');
   return JSON.stringify([url.href.replace(/\/$/, ''), id]);
 }
-function documentedCapacity(id, known) {
-  const leaf = id.split('/').at(-1), prefix = id.includes('/') ? id.slice(0, id.lastIndexOf('/')) : '';
-  if (/^vllm$/i.test(prefix)) return null;
-  // Match specifications without rewriting the case-sensitive upstream ID or cache key.
-  const alias = Object.entries(known.aliases || {}).find(([name]) => name.toLowerCase() === id.toLowerCase())?.[1];
-  const entry = Object.entries(known.models || {}).find(([name]) => name.toLowerCase() === (alias || leaf).toLowerCase())?.[1];
-  return entry && { capacity: tokenCount(entry.tokens), source: entry.source, ...(alias ? { aliasOf: alias } : {}) };
-}
-export function rememberContexts({ file, base, models, official = [], known = {}, write }) {
+export function rememberContexts({ file, base, models, pool, write }) {
   let saved; try { saved = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   const cache = saved?.version === 1 && saved.entries && !Array.isArray(saved.entries)
     ? saved : { version: 1, entries: {} };
   let changed = false;
   for (const model of models) {
-    const key = contextKey(base, model.id), previous = cache.entries[key];
-    const documented = documentedCapacity(model.id, known);
-    const fallback = ['unreported', 'probe-fallback', 'default-context-window'].includes(previous?.source);
-    let found, capacity = reportedCapacity(model);
-    if (capacity) found = { capacity, source: 'gateway-model-metadata' };
-    if (!found && previous?.source === 'gateway-model-metadata' && tokenCount(previous.capacity)) continue;
-    const leaf = model.id.split('/').at(-1);
-    if (!found && (/^gpt(?:-|\d)/i.test(leaf) || /^gpt\//i.test(model.id))) {
-      const native = official.find(item => item.slug?.toLowerCase() === leaf.toLowerCase());
-      capacity = tokenCount(native?.max_context_window);
-      if (capacity) found = { capacity, source: 'native-model-catalog-max' };
-    }
-    if (!found && previous?.source !== 'native-model-catalog-max' && documented?.capacity) found = documented;
-    if (!found && previous && tokenCount(previous.capacity) && !fallback) continue;
-    const next = found || { capacity: DEFAULT_CONTEXT_WINDOW, source: 'default-context-window' };
-    if (Object.entries(next).every(([field, value]) => previous?.[field] === value)) continue;
-    const { aliasOf, ...savedFields } = previous || {};
-    cache.entries[key] = { ...savedFields, ...next };
+    const key = pool ? contextKey(pool.profile(model._providerId).baseUrl, model._upstreamId) : contextKey(base, model.id);
+    const previous = cache.entries[key];
+    // Refresh never changes an existing capacity. A new model starts with
+    // the launcher default even if the catalog advertises a different window.
+    if (tokenCount(previous?.capacity)) continue;
+    cache.entries[key] = { ...previous, capacity: DEFAULT_CONTEXT_WINDOW, source: 'default-context-window' };
     changed = true;
   }
   if (changed) {

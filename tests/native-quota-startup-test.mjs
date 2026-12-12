@@ -30,7 +30,7 @@ const partialArchive = writeArchive('partial.asar', { 'quota.js': source, 'chang
 const context = 'export const __webpack_modules__={ctx:function(e,t,n){let selected=(0,hooks.i1)(scope.u,(thread,{get:read})=>read(settings,thread)?.model??null),usage=(0,store.tv)("tokenUsageInfo"),selector=(0,hooks.i1)(scope.u,(thread,{get:read})=>null==thread?null:read(usage,{hostId:read(hosts.qX,thread),threadId:thread}));return selector}};';
 const fast = 'export const __webpack_modules__={fast(e,t,n){const p=host,m=(0,i.tn)(p),h=m?.authMethod==="chatgpt"||m?.authMethod==="personalAccessToken"||m?.authMethod==="amazonBedrock";return{serviceTierAccess:h}}};';
 const runtimePartialArchive = writeArchive('runtime-partial.asar', { 'quota.js': source, 'context.js': context, 'fast.js': fast });
-const cases = { ready: 'ready', notified: 'ready', 'script-error': 'native_command_failed', 'module-error': 'native_module_import_failed',
+const cases = { ready: 'ready', 'context-only': 'ready', notified: 'ready', 'script-error': 'native_command_failed', 'module-error': 'native_module_import_failed',
   'partial-module-error': 'native_module_changed', 'updated-module-format': 'native_module_format',
   pending: 'native_module_load_timeout', unstarted: 'native_bootstrap_not_started', 'foreign-page': 'native_page_not_attached',
   unresponsive: 'native_command_timeout', exit: 'exit', 'missing-archive': 'ENOENT', 'updated-renderer': 'native_ui_unsupported',
@@ -55,7 +55,7 @@ try {
           debugArgs = args;
           const port = args.find(value => value.startsWith('--remote-debugging-port='))?.split('=')[1];
           child = port
-            ? spawn(process.execPath, [fileURLToPath(new URL('./fixtures/native-debugger.mjs', import.meta.url)), port, scenario === 'split-renderer' ? 'ready' : scenario], { windowsHide: true, stdio: 'ignore' })
+            ? spawn(process.execPath, [fileURLToPath(new URL('./fixtures/native-debugger.mjs', import.meta.url)), port, scenario === 'split-renderer' ? 'ready' : scenario, path.join(root, 'data/cache/models-smr.json')], { windowsHide: true, stdio: 'ignore' })
             : spawn(process.execPath, ['-e', 'setInterval(() => {}, 500)'], { windowsHide: true, stdio: 'ignore' });
           await once(child, 'spawn'); return child;
         } });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { NonGptAdapter, NonGptEvents } from '../src/non-gpt-compat.mjs';
+import { chatRequest } from '../src/chat-compat.mjs';
 import { normalizeGptHistory } from '../src/history-compat.mjs';
 import { ssePackets } from '../src/sse.mjs';
 import { Readable } from 'node:stream';
@@ -37,6 +38,24 @@ assert.equal(normalizeGptHistory({input:[foreignReadable]}).payload.input[0].sum
 assert.equal(readableWire.input[0].summary[0].text,'Keep test number 7395');
 assert.throws(()=>adapter.raw('{"input":123}'),e=>e.code==='invalid_upstream_tool_arguments');
 assert.throws(()=>new NonGptAdapter({input:[{type:'compaction',encrypted_content:'opaque'}]}).request(),/Restore readable context/);
+const oldHistory={model:'Qoder/minimax-m4',input:[
+  {type:'compaction',id:'cmp_first',encrypted_content:'hidden',summary:[{type:'summary_text',text:'prior work'}]},
+  {type:'item_reference',id:'cmp_first'},{type:'compaction',encrypted_content:'hidden'},
+  {type:'message',role:'user',content:'add rows'},
+  {type:'custom_tool_call',name:'read',call_id:'keep1',input:'test'},
+  {type:'custom_tool_call_output',call_id:'keep1',output:'ok'},
+  {type:'message',role:'user',content:'continue'}]};
+const oldSnapshot=JSON.stringify(oldHistory);
+const history=new NonGptAdapter(oldHistory).request({releaseOriginal:true});
+assert.equal(JSON.stringify(oldHistory),oldSnapshot); assert(!JSON.stringify(history).includes('hidden'));
+assert.deepEqual(history.input.map(item=>item.type),['message','message','function_call','function_call_output','message']);
+assert.equal(history.input[0].content[0].text,'prior work');
+assert.equal(history.input[2].call_id,history.input[3].call_id);
+const chat=chatRequest(history).messages;
+assert.deepEqual(chat.map(message=>message.role),['assistant','user','assistant','tool','user']);
+assert.equal(chat[2].tool_calls[0].id,chat[3].tool_call_id);
+assert.equal(chat.at(-1).content,'continue');
+assert(!JSON.stringify(chat).includes('hidden'));
 const trigger={input:[{type:'compaction_trigger'}]}, triggerBefore=JSON.stringify(trigger);
 assert.throws(()=>new NonGptAdapter(trigger).request(),e=>e.status===400&&e.code==='incompatible_compaction_provider');
 assert.equal(JSON.stringify(trigger),triggerBefore);
@@ -50,4 +69,4 @@ for (const tail of ['', '\n', '\r\n', '\n\n', '\r\n\r\n']) {
   assert.equal(decoded.length, 1); assert.equal(decoded[0].data.type, 'small');
 }
 await assert.rejects(async()=>{for await(const p of ssePackets(Readable.from([Buffer.from('data: '+JSON.stringify({value:'X'.repeat(50)}))]),{maxEventBytes:32})){}},/Upstream event exceeds limit/);
-console.log(JSON.stringify({passed:true,checks:['immutable request; future model policy','custom/namespace/carrier/tool-choice conversion','GPT thinking filtered without changing effort','stream IDs and final output agree','foreign reasoning remains distinguishable after ID repair','malformed tool input not executed or rewritten','opaque compaction fails explicitly','split Unicode/CRLF/EOF SSE']},null,2));
+console.log(JSON.stringify({passed:true,checks:['immutable request; future model policy','custom/namespace/carrier/tool-choice conversion','GPT thinking filtered without changing effort','stream IDs and final output agree','foreign reasoning remains distinguishable after ID repair','malformed tool input not executed or rewritten','readable history resumes across checkpoints, opaque-only requests fail explicitly','split Unicode/CRLF/EOF SSE']},null,2));

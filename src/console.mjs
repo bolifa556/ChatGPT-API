@@ -11,7 +11,7 @@ import { readEnvFile, readSettings, publicSettings, saveSettings, settingsRevisi
 import { officialModels, rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
 import { imageOnlyModel, imageCapabilities, automaticImageCandidates } from './image-compat.mjs';
 import { modelStrengths } from './model-strength.mjs';
-import { probeModels } from './model-probe.mjs';
+import { probeModels, probeCapacity } from './model-probe.mjs';
 import { cleanManagedLogs, createDiagnosticLog, describeError, errorDetails } from './diagnostics.mjs';
 import { listenBrowserLoopback } from './transport.mjs';
 
@@ -36,7 +36,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   root = path.resolve(root);
   cleanManagedLogs(root);
   let env = readEnvFile(path.join(root, 'data/.env'));
-  let pendingCatalog, available, installing = false;
+  let measuring = false, pendingCatalog, available, installing = false;
   let version = readJson(path.join(root, 'package.json'), { version: '3.1.5' }).version;
   const build = crypto.createHash('sha256');
   for (const file of ['src/console.mjs', 'src/update.mjs', 'src/model-probe.mjs', 'src/model-context.mjs', 'src/model-strength.mjs', 'src/settings.mjs', 'src/transport.mjs', 'assets/console/index.html', 'assets/console/console.js', 'assets/console/console.css']) {
@@ -83,16 +83,11 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   }
   function models(pool) {
     const official = officialModels(root);
-    const known = readJson(path.join(root, 'assets/model-contexts.json'), {});
     const template = readJson(path.join(root, 'assets/model-template.json'), {}).models?.[0] || { context_window: 128000 };
-    const capacities = new Map();
-    for (const profile of pool.profiles()) {
-      if (!profile.baseUrl) continue;
-      capacities.set(profile.id, rememberContexts({ file: path.join(root, 'data/cache/model-contexts.json'), base: profile.baseUrl,
-        models: pool.models.filter(model => model._providerId === profile.id && !imageOnlyModel(model)).map(model => ({ ...model, id: model._upstreamId })), official, known }));
-    }
+    const capacities = rememberContexts({ file: path.join(root, 'data/cache/model-contexts.json'), pool,
+      models: pool.models.filter(model => !imageOnlyModel(model)) });
     return pool.models.map(model => {
-      const profile = pool.profile(model._providerId), record = capacities.get(profile.id)?.entries[contextKey(profile.baseUrl, model._upstreamId)];
+      const profile = pool.profile(model._providerId), record = capacities.entries[contextKey(profile.baseUrl, model._upstreamId)];
       const selected = settings.defaultImageModel;
       const configuredImage = [profile.imageModel, profile.imageEditModel].includes(model._upstreamId)
         || selected?.providerId === profile.id && selected.modelId === model._upstreamId;
@@ -197,6 +192,22 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           }
           if (addedSource) await refreshModels();
           return json(res, 200, await state());
+        }
+        if (req.method === 'POST' && url.pathname === '/api/capacity') {
+          const value = await requestBody(req);
+          if (measuring) return json(res, 409, { error: '正在检测另一个模型，请稍候。' });
+          const currentEnv = readEnvFile(path.join(root, 'data/.env'));
+          const pool = new GatewaySources(root, currentEnv, { transport: process.platform === 'win32' ? currentEnv.GATEWAY_TRANSPORT : 'direct',
+            tunnelPort: Number(currentEnv.GATEWAY_TUNNEL_PORT || 18003) });
+          measuring = true;
+          try {
+            pool.loadCached(readJson(path.join(root, 'data/cache/catalog-state.json'), {}));
+            const model = pool.models.find(item => item.id === value.id);
+            if (!model || imageOnlyModel(model) || value.revision !== settingsRevision(pool.settings))
+              return json(res, 409, { error: '模型或设置已变更，请刷新后再试。' });
+            const capacity = await probeCapacity(pool, model, lifetime.signal);
+            return json(res, 200, { capacity });
+          } finally { measuring = false; pool.destroy(); }
         }
         if (req.method === 'POST' && url.pathname === '/api/refresh') {
           await refreshModels(); return json(res, 200, await state());

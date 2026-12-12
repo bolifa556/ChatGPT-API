@@ -1,7 +1,7 @@
 const $ = selector => document.querySelector(selector);
 const escape = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const contextNumber = value => (value / 1000).toLocaleString('en-US', { maximumFractionDigits: 3 });
-const contextText = value => contextNumber(value ?? 262000) + 'K';
+const contextText = value => contextNumber(value ?? 1000000) + 'K';
 let token = location.hash.slice(1) || sessionStorage.getItem('console-token') || '';
 if (token) sessionStorage.setItem('console-token', token);
 let lifetime;
@@ -373,7 +373,7 @@ function editModel(button, model) {
   };
 }
 function strengthCell(model) {
-  const title = capability => ({ catalog: '接口声明', 'native-catalog': '官方模型目录', documentation: '官方型号规格', 'model-validation': '接口声明', manual: '手动设置' })[capability?.source] || '';
+  const title = capability => ({ catalog: '接口声明', 'native-catalog': '官方模型目录', documentation: '官方型号规格', 'model-validation': '接口声明', 'effort-requests': '请求测试', manual: '手动设置' })[capability?.source] || '';
   const text = capability => capability?.status === 'known' ? capability.levels.map(strengthLabel).join(' / ') : capability?.status === 'unsupported' ? '不支持' : '无法检测';
   if (model.kind !== 'image') return editable(model, 'reasoning', text(capabilityFor(model, 'reasoning')), 'strength-levels');
   const choice = draft.imageStrengths?.[model.overrideKey] || {};
@@ -385,6 +385,24 @@ function strengthCell(model) {
     const value = levels.includes(choice[field]) ? choice[field] : levels.includes(capability.highest) ? capability.highest : '';
     return '<div class="strength-control" title="' + escape(title(capability)) + '">' + editable(model, field, name, 'strength-name') + '<button type="button" class="choice-trigger compact image-strength" data-key="' + escape(model.overrideKey) + '" data-field="' + field + '" value="' + escape(value) + '" aria-label="' + escape(model.name + ' ' + name + '强度') + '"></button></div>';
   }).join('') + '</div>';
+}
+let measuringId;
+async function measureModel(model) {
+  if (measuringId || !confirm('实测 ' + model.name + ' 的容量？\n\n将向该来源发送最多 4 次长文本请求，合计最多约 267 万输入 Token，可能产生费用。不会发送聊天记录。')) return;
+  if (!await flush()) return;
+  measuringId = model.id;
+  renderModels();
+  try {
+    const result = await api('capacity', { id: model.id, revision: draft.revision });
+    const current = data.models.find(item => item.id === model.id);
+    if (current) Object.assign(current, { detectedCapacity: result.capacity, capacitySource: 'context-requests' });
+    toast('实测容量 ' + contextText(result.capacity) + (draft.modelCapacities?.[model.overrideKey] ? '，保留手动设置。' : '。'));
+  } catch (error) { toast(error.message); }
+  finally { measuringId = null; if (!$('.model-editor')) renderModels(); }
+}
+function measureButton(model) {
+  return '<button class="measure" data-measure="' + escape(model.id) + '" type="button" ' + (measuringId ? 'disabled ' : '') +
+    'aria-label="实测 ' + escape(model.name) + ' 容量">' + (measuringId === model.id ? '检测中' : '实测') + '</button>';
 }
 function renderModels() {
   if (!data) return;
@@ -405,8 +423,9 @@ function renderModels() {
         : '<span class="model-note">仅图片编辑</span>';
       return '<tr class="image-model-row"><td><strong>' + escape(model.name) + '</strong><span class="model-kind">图片</span></td><td>' + escape(providerName) + '</td><td></td><td>' + control + '</td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
     }
-    return '<tr><td><strong>' + escape(model.name) + '</strong></td><td>' + escape(providerName) + '</td><td>' + editable(model, 'capacity', contextText(capacity)) + '</td><td><div class="model-current">' + editable(model, 'context', contextText(actual)) + '<svg class="context-arrow" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h13M11 5l5 5-5 5"/></svg><span class="context-effective" data-effective="' + escape(model.overrideKey) + '">' + contextText(Math.floor(actual * (model.effectivePercent ?? 95) / 100)) + '</span></div></td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
+    return '<tr><td><strong>' + escape(model.name) + '</strong></td><td>' + escape(providerName) + '</td><td>' + editable(model, 'capacity', contextText(capacity)) + measureButton(model) + '</td><td><div class="model-current">' + editable(model, 'context', contextText(actual)) + '<svg class="context-arrow" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h13M11 5l5 5-5 5"/></svg><span class="context-effective" data-effective="' + escape(model.overrideKey) + '">' + contextText(Math.floor(actual * (model.effectivePercent ?? 95) / 100)) + '</span></div></td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
   }).join('');
+  for (const button of document.querySelectorAll('[data-measure]')) button.onclick = () => measureModel(models.find(model => model.id === button.dataset.measure));
   for (const button of document.querySelectorAll('[data-edit]')) button.onclick = () => editModel(button, models.find(model => model.overrideKey === button.dataset.key));
   for (const select of document.querySelectorAll('.image-strength')) {
     const capability = capabilityFor(models.find(item => item.overrideKey === select.dataset.key), select.dataset.field);

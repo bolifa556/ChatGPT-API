@@ -137,6 +137,26 @@ const single = adapter.response(chatResponse({ id: 'chat_fixture', created: 10, 
 assert.deepEqual(single, completed);
 const sparseUsage = chatResponse({ id: 'sparse_usage', usage: { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5, completion_tokens_details: { text_tokens: 3 } }, choices: [{ finish_reason: 'stop', message: { content: 'OK' } }] }, model).usage;
 assert.deepEqual(sparseUsage, { input_tokens: 2, output_tokens: 3, total_tokens: 5 });
+{
+  const usage = { input_tokens: 299998, output_tokens: 2, input_tokens_details: { cached_tokens: 240000 }, total_tokens: 540000 };
+  const fixed = responseMessagePhases({ usage }).usage;
+  assert.equal(fixed.total_tokens, 300000);
+  assert.equal(fixed.input_tokens_details.cached_tokens, 240000);
+  assert.equal(usage.total_tokens, 540000);
+  for (const total of [300000, 305000]) {
+    const other = { ...usage, total_tokens: total };
+    assert.equal(responseMessagePhases({ usage: other }).usage, other);
+  }
+  const chat = new ChatEvents('Qoder/minimax-m4');
+  chat.convert({ id: 'usage_update', choices: [{ delta: { content: 'OK' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 480000, completion_tokens: 2, total_tokens: 480002 } });
+  chat.convert({ id: 'usage_update', choices: [], usage: { prompt_tokens: 299998 } });
+  assert.equal(chat.finish().at(-1).response.usage.total_tokens, 300000);
+  const reply = chatResponse({ id: 'usage_cache', choices: [{ message: { content: 'OK' }, finish_reason: 'stop' }],
+    usage: { prompt_tokens: 299998, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 240000 }, total_tokens: 540000 } }, model);
+  assert.deepEqual(reply.usage, fixed);
+  checks.push('Gateway token totals exclude duplicate cached tokens and obsolete streaming snapshots');
+}
 const limited = new ChatEvents(model);
 limited.convert({ id: 'limited', choices: [{ delta: { content: 'Partial' }, finish_reason: 'length' }] });
 assert.equal(limited.finish().at(-1).type, 'response.incomplete');

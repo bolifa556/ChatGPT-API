@@ -17,6 +17,7 @@
     "glm-5.2": { "tokens": 1000000, "source": "https://www.alibabacloud.com/help/zh/model-studio/glm" },
     "glm-5.3": { "tokens": 1048576, "source": "https://www.alibabacloud.com/help/zh/model-studio/glm-5-3" },
     "kimi-k2.7-code": { "tokens": 256000, "source": "https://help.aliyun.com/zh/model-studio/text-generation-model/" },
+    "MiniMax-M4": { "tokens": 1000000, "source": "https://docs.qoder.com/events/minimax-m4-discount" },
     "MiniMax-M2.5": { "tokens": 192000, "source": "https://www.alibabacloud.com/help/en/model-studio/text-generation-model" }
   },
   "aliases": {

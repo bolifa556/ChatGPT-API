@@ -21,7 +21,7 @@ export class GatewaySources {
     this.secrets = new Set(this.settings.providers.map(profile => profile.apiKey).filter(Boolean));
     this.file = path.join(root, 'data/cache/gateway-sources.json');
     this.saved = readJson(this.file) || { version: 1, sources: [] };
-    this.models = []; this.sources = [];
+    this.models = []; this.modelsById = new Map(); this.sources = [];
     this.protocols = new WeakMap();
     this.wsCompatibilityFile = path.join(root, 'data/cache/websocket-compatibility.json');
     this.wsUnavailable = new Map();
@@ -44,8 +44,8 @@ export class GatewaySources {
     }
     return this.agents.get(key);
   }
-  target(model, catalog = this.models) {
-    const metadata = catalog.find(candidate => candidate.id === model);
+  target(model) {
+    const metadata = this.modelsById.get(model);
     const profile = this.profile(metadata?._providerId || 'default');
     if (!profile || !metadata) throw Object.assign(new Error('The selected API model or source is no longer enabled.'), { status: 400, code: 'unknown_model' });
     const modelId = metadata._upstreamId || metadata.id;
@@ -95,24 +95,25 @@ export class GatewaySources {
   }
   collect(records) {
     const capabilities = readJson(path.join(this.root, 'data/cache/model-contexts.json'))?.entries || {};
-    const seen = new Set(), models = [], sources = [];
+    const byId = new Map(), models = [], sources = [];
     for (const profile of this.profiles()) {
       const record = records.find(source => source.id === profile.id && source.fingerprint === this.identity(profile));
       if (!record || !Number.isFinite(Date.parse(record.checkedAt)) || Date.now() - Date.parse(record.checkedAt) >= TTL) continue;
       sources.push(record);
       for (const original of record.models || []) {
         const id = publicModelId(profile.id, original.id);
-        if (seen.has(id)) throw new Error('Duplicate public model identity: ' + id);
-        seen.add(id); models.push({ ...original, id, _providerId: profile.id, _upstreamId: original.id,
+        if (byId.has(id)) throw new Error('Duplicate public model identity: ' + id);
+        const model = { ...original, id, _providerId: profile.id, _upstreamId: original.id,
           _probedStrengths: capabilities[contextKey(profile.baseUrl, original.id)]?.strengths,
           _strengthOverrides: this.settings.strengthOverrides[overrideKey(profile.id, original.id)],
           // Older caches used this extension for every native request. Keep
           // that behavior until the existing one-shot discovery identifies the
           // endpoint; newly discovered ordinary APIs get no proprietary headers.
-          _nativeHeaderPrefix: record.nativeHeaderPrefix ?? 'x-bf-eh-', _nativeProxy: Boolean(record.nativeHeaderPrefix) });
+          _nativeHeaderPrefix: record.nativeHeaderPrefix ?? 'x-bf-eh-', _nativeProxy: Boolean(record.nativeHeaderPrefix) };
+        byId.set(id, model); models.push(model);
       }
     }
-    this.models = models; this.sources = sources;
+    this.models = models; this.modelsById = byId; this.sources = sources;
     return models;
   }
   loadCached(legacy) { this.adoptLegacy(legacy); return this.collect(this.saved.sources || []); }

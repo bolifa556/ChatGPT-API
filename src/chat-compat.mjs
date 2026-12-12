@@ -159,9 +159,13 @@ export function chatRequest(payload, metadata, gateway) {
 
 function mergeUsage(previous, value) {
   const result = { ...previous };
-  for (const [source, target] of [['prompt_tokens','input_tokens'],['completion_tokens','output_tokens'],['total_tokens','total_tokens']]) {
-    if (Number.isSafeInteger(value[source]) && value[source] >= 0) result[target] = value[source];
+  for (const [source, target] of [['prompt_tokens','input_tokens'],['completion_tokens','output_tokens']]) {
+    if (!Number.isSafeInteger(value[source]) || value[source] < 0) continue;
+    // An earlier streaming snapshot cannot describe revised token counts.
+    if (result[target] !== value[source]) delete result.total_tokens;
+    result[target] = value[source];
   }
+  if (Number.isSafeInteger(value.total_tokens) && value.total_tokens >= 0) result.total_tokens = value.total_tokens;
   for (const [source, target] of [['prompt_tokens_details','input_tokens_details'],['completion_tokens_details','output_tokens_details']]) {
     if (value[source]) result[target] = { ...result[target], ...copy(value[source]) };
   }

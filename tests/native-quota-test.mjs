@@ -47,6 +47,12 @@ try {
   assert(refreshed.some(asset => asset.submitCount === 1));
   writeArchive({ 'quota.js': source, 'shared-composer.js': sharedSubmitModule });
   assert(nativeQuotaAssets(archive, index).some(asset => asset.url.endsWith('/shared-composer.js') && asset.submitCount === 1));
+  const large = namedModule.replace('={composer', '={unused(){return "' + 'z'.repeat(50000) + '"},composer');
+  writeArchive({ 'shared.js': large });
+  const [slim] = nativeQuotaAssets(archive, index);
+  assert.equal(slim.moduleId, 'composer');
+  assert(!slim.source.includes('unused'));
+  assert.deepEqual(nativeQuotaAssets(archive, index), [slim]);
   writeArchive({ 'quota.js': source, 'context.js': contextModule });
   const contextAssets = nativeQuotaAssets(archive, index);
   assert.equal(contextAssets.length, 2, 'The context selector was omitted from the runtime compatibility index');
@@ -188,6 +194,10 @@ try {
   globalThis[key].contextWindows = { 'Gateway/model': 950000, 'Other/model': 248900 };
   const adaptedContext = scopeNativeQuota(contextSource, key);
   assert.equal(adaptedContext.contextCount, 1);
+  const current = scopeNativeQuota(contextSource.replace('store.tv', 'store.t'), key);
+  assert.equal(current.contextCount, 1);
+  assert.equal(current.text, adaptedContext.text.replace('store.tv', 'store.t'));
+  assert.equal(scopeNativeQuota(contextSource.replace('store.tv', 'store.t').replace('?.model', '?.other'), key).contextCount, 0);
   const selected = new Function('hooks', 'scope', 'store', 'hosts', 'settings', adaptedContext.text)(
     { i1: (_scope, read) => read }, { u: 'scope' }, { tv: () => 'usage' }, { qX: 'host' }, 'settings');
   const usage = { modelContextWindow: 475000, last: { totalTokens: 12345 }, total: { totalTokens: 98765 } };

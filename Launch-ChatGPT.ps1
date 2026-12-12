@@ -84,10 +84,8 @@ try {
     Initialize-DeferredLauncherSettings $packageDir
     Restore-LauncherConfig $packageDir $configPath
     Stop-Helpers
-    if ($Mode -ne 'official') { Assert-LauncherApiConfigured $packageDir }
     $nodePath = Join-Path $packageDir 'runtime\node.exe'
     if (-not (Test-Path -LiteralPath $nodePath)) { throw '缺少 runtime\node.exe，请使用完整安装包。' }
-    $shimPath = Join-Path $packageDir 'src\shim.mjs'
     $authMode = Get-LauncherRouteMode $Mode (Get-CodexHome)
     $launchPhase = '准备模型目录'
     if ($Mode -eq 'official') { $prepared = Ensure-LocalRouter $packageDir $authMode $Mode -PrepareOnly -NativeCli $native.cli }
@@ -105,7 +103,7 @@ try {
     $shimBase = 'http://127.0.0.1:' + $shimPort + '/v1'
     $launchPhase = '准备临时配置'
     $recoverySession = Register-LauncherRecovery $packageDir $configPath
-    Apply-LauncherConfig $packageDir $configPath $authMode $shimBase $baseUrl $Mode
+    Apply-LauncherConfig $packageDir $configPath $authMode $shimBase $baseUrl $Mode -ModelIds $prepared.modelIds
     $launchPhase = '兼容历史对话'
     $desktopOption = if ($authMode -eq 'gateway') { '--desktop' } else { '--desktop-repair' }
     $null = & $nodePath (Join-Path $packageDir 'src\repair-thread-providers.mjs') 'begin' (Get-CodexHome) $packageDir $desktopOption 2> (Join-Path $packageDir 'data\logs\provider-repair-stderr.log')

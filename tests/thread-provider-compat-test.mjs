@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
@@ -64,6 +66,21 @@ try {
     return readdir(dir, ...options);
   };
   try {
+    const cli = fileURLToPath(new URL('../src/repair-thread-providers.mjs', import.meta.url));
+    const desktop = path.join(home, '.codex-global-state.json');
+    const preferences = { 'electron-account-renderer-state-v1': { owner: 'fixture', inactive: {} },
+      'electron-persisted-atom-state': { locale: 'zh-CN' }, 'local-projects': { fixture: { name: 'Fixture' } } };
+    fs.writeFileSync(desktop, JSON.stringify(preferences));
+    const run = action => execFileSync(process.execPath, [cli, action, home, root, '--desktop'], { windowsHide: true });
+    run('begin');
+    assert(fs.existsSync(journal));
+    assert(fs.existsSync(path.join(data,'state/desktop-state-compatibility.json')));
+    run('restore');
+    assert.deepEqual(JSON.parse(fs.readFileSync(desktop)), preferences);
+    assert.deepEqual(rows(current), originalRows);
+    assert(!fs.existsSync(journal));
+    assert(!fs.existsSync(path.join(data,'state/desktop-state-compatibility.json')));
+    checks.push('One restore process recovers project preferences and conversation providers');
     const dry = await repairThreadProviders({ ...ctx, dryRun: true });
     assert.equal(dry.candidates.length, 4);
     assert(!fs.existsSync(journal));

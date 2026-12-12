@@ -18,22 +18,21 @@ function Get-GatewayTransport([string]$value) {
     return 'direct'
 }
 function Add-RouterHelper([string]$packageDir, $process, [string]$marker) {
-    $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $process.Id)
+    $p = if ($process -is [Diagnostics.Process]) { Get-CimInstance Win32_Process -Filter ('ProcessId=' + $process.Id) } else { $process }
     if(-not $p){throw 'Router helper exited during startup.'}
     $file=Get-LauncherDataPath $packageDir 'runtime-state.json'
     $state=if(Test-Path -LiteralPath $file){(Read-LauncherText $file)|ConvertFrom-Json}else{$null}
     $items=@()
     if($state -and $state.version -eq 2){
         foreach($entry in @($state.helpers)){
-            $alive=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$entry.pid) -ErrorAction SilentlyContinue
-            if($alive -and (Test-RecordedProcess $entry) -and $alive.ProcessId -ne $p.ProcessId){$items+=$entry}
+            if($entry.pid -ne $p.ProcessId -and (Test-RecordedProcess $entry)){$items+=$entry}
         }
     }
     $items+=@{pid=$p.ProcessId;exe=$p.ExecutablePath;createdAt=$p.CreationDate.ToUniversalTime().ToString('o');marker=$marker}
     Write-Utf8File $file (@{version=2;helpers=$items}|ConvertTo-Json -Depth 5)
 }
 function Get-LauncherRouterSelection([string]$packageDir, [string]$routeMode = '', [string]$entryMode = '') {
-    $state = Read-LauncherState $packageDir
+    if (-not $entryMode -or -not $routeMode) { $state = Read-LauncherState $packageDir }
     if (-not $entryMode) {
         $entryMode = if ($state -and $state.active -and $state.entryMode) { [string]$state.entryMode } else { 'api' }
         if (-not $state -or -not $state.active) {
@@ -63,9 +62,11 @@ function Ensure-LocalRouter([string]$packageDir, [string]$routeMode = '', [strin
     $key=[string]$settings['API_KEY']
     $port=if($settings['SHIM_PORT']){[int]$settings['SHIM_PORT']}else{8102}
     $url='http://127.0.0.1:'+ $port +'/healthz'
-    $sha=[Security.Cryptography.SHA256]::Create()
-    try{$sourceId=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($baseUrl+"`n"+$key)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
-    $buildId=if ($PrepareOnly) { '' } else { Get-RouterBuildId $packageDir }
+    if (-not $PrepareOnly) {
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$sourceId=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($baseUrl+"`n"+$key)))).Replace('-','').ToLowerInvariant()}finally{$sha.Dispose()}
+        $buildId=Get-RouterBuildId $packageDir
+    }
     $lock=$null
     try{
         for($n=0;$n -lt 100 -and -not $lock;$n++){
@@ -85,13 +86,13 @@ function Ensure-LocalRouter([string]$packageDir, [string]$routeMode = '', [strin
             $clientVersion = Get-NativeClientVersion $nativeCli -CacheOnly:$PrepareOnly
             if ($PrepareOnly -and -not $clientVersion) {
                 $nativeCatalog = Join-Path (Get-CodexHome) 'models_cache.json'
-                $cachedModels = $null
-                if (Test-Path -LiteralPath $nativeCatalog -PathType Leaf) {
-                    try { $cachedModels = (Read-LauncherText $nativeCatalog | ConvertFrom-Json).models } catch {}
+                # The router already parses this file. A catalog from before
+                # the installed CLI was updated cannot identify its version.
+                $cached = Get-Item -LiteralPath $nativeCatalog -ErrorAction SilentlyContinue
+                if (-not $cached -or -not $cached.Length -or ($nativeCli -and
+                    $cached.LastWriteTimeUtc -lt [IO.File]::GetLastWriteTimeUtc($nativeCli))) {
+                    $clientVersion = Get-NativeClientVersion $nativeCli
                 }
-                # The native client supplies its current protocol version on
-                # model requests. Probe the binary only if its catalog is needed.
-                if (-not $cachedModels) { $clientVersion = Get-NativeClientVersion $nativeCli }
             }
         }
         $logDir=Join-Path $packageDir 'data\logs';[void](New-Item -ItemType Directory -Path $logDir -Force)
@@ -118,7 +119,7 @@ function Ensure-LocalRouter([string]$packageDir, [string]$routeMode = '', [strin
         $routeState = @{version=2;mode=$mode;entryMode=$entryMode;nativeAccount=$nativeAccount;gatewayTransport=$transport;officialProxy=(Get-ExistingOfficialProxy);clientVersion=$clientVersion}
         Write-Utf8File (Get-LauncherDataPath $packageDir 'route-state.json') ($routeState|ConvertTo-Json -Compress)
         $node=Join-Path $packageDir 'runtime\node.exe';$script=Join-Path $packageDir 'src\shim.mjs'
-        $text=& $node $script --prepare --cached 2> (Join-Path $logDir 'prepare-stderr.log')
+        $text=& $node $script --prepare --cached --launcher 2> (Join-Path $logDir 'prepare-stderr.log')
         if($LASTEXITCODE -ne 0){throw ('Model refresh failed: '+(Read-LauncherText (Join-Path $logDir 'prepare-stderr.log')))}
         $prepared=($text -join '')|ConvertFrom-Json
         if ($prepared.refreshOnStart) {

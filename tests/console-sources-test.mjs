@@ -96,8 +96,8 @@ try {
   assert.equal(catalog.length, 4); assert(catalog.some(model => model.slug === models[0]));
   const alias = '@p_bbbbbbbb/' + models[0], chatAlias = '@p_bbbbbbbb/' + models[1];
   const entry = catalog.find(model => model.slug === alias); assert(entry.display_name.includes('Source B')); assert.equal(entry.context_window, 64000);
-  assert.equal(catalog.find(model => model.slug === models[0]).context_window, 128000);
-  checks.push('Sources with duplicate model names keep independent stable identities and actual capacity limits');
+  assert.equal(catalog.find(model => model.slug === models[0]).context_window, 500000);
+  checks.push('Sources with duplicate model names keep independent stable identities and independent context settings');
   const router = run([]); await until(() => fetch('http://127.0.0.1:' + port + '/healthz').then(response => response.ok).catch(() => false));
   assert.equal((await wsTurn(alias)).response.model, alias); assert.equal(records.at(-1).source, 'b'); assert.equal(records.at(-1).body.model, models[0]);
   await wsTurn(models[0]); assert.equal(records.at(-1).source, 'a');

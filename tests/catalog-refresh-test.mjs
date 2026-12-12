@@ -79,6 +79,9 @@ async function prepare(...args) {
   return JSON.parse(prep.output);
 }
 try {
+  state(''); await prepare();
+  assert.equal(records.at(-1).version, '0.158.0');
+  checks.push('Windows cold start uses the version in the native model catalog until the client supplies its own');
   state('0.159.0'); await prepare();
   assert.deepEqual(menu().slice(0, 2), [latest, old]);
   assert.equal(records.at(-1).version, '0.159.0');
@@ -215,6 +218,17 @@ try {
   assert.equal(records.length, officialCallsBefore);
   assert.deepEqual(menu().map(model => model.slug), complete);
   checks.push('A complete fresh menu is ready for the first client read without any network wait');
+  const changed = JSON.parse(fs.readFileSync(settings, 'utf8'));
+  changed.providers[1].name = 'Renamed source';
+  fs.writeFileSync(settings, JSON.stringify(changed));
+  const local = await prepare('--cached', '--launcher');
+  assert.equal(local.refreshOnStart, true);
+  assert.deepEqual(local.modelIds, complete);
+  assert.equal(gatewayRequests.length, gatewayCallsBefore);
+  assert.equal(records.length, officialCallsBefore);
+  assert.match(menu().find(item => item.slug === '@p_secondary/Vendor/secondary').display_name, /Renamed source/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(fixture,'data/cache/catalog-state.json'))).configurationId, local.configurationId);
+  checks.push('Local settings changes rebuild the menu from matching credentials without network requests');
   const sourcesFile = path.join(fixture, 'data/cache/gateway-sources.json');
   const cachedSources = JSON.parse(fs.readFileSync(sourcesFile, 'utf8'));
   cachedSources.sources.find(source => source.id === 'p_secondary').checkedAt = new Date(Date.now() - 25 * 3600_000).toISOString();
@@ -223,6 +237,12 @@ try {
   assert(gatewayRequests.slice(gatewayCallsBefore).includes('/secondary/v1/models'));
   assert.deepEqual(menu().map(model => model.slug), complete);
   checks.push('A missing or expired enabled source is discovered before the first menu read');
+  const mismatched = JSON.parse(fs.readFileSync(sourcesFile, 'utf8'));
+  mismatched.sources.find(source => source.id === 'p_secondary').fingerprint = 'old-url-or-key';
+  fs.writeFileSync(sourcesFile, JSON.stringify(mismatched));
+  assert.equal((await prepare('--cached')).refreshOnStart, false);
+  assert.deepEqual(menu().map(model => model.slug), complete);
+  checks.push('A mismatched URL or key never reuses a cached source');
   fs.unlinkSync(settings);
 
   fs.unlinkSync(path.join(home, 'auth.json'));

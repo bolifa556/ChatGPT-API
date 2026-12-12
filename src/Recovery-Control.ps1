@@ -1,7 +1,9 @@
 ﻿function Get-RecoveryPath([string]$packageDir) { return Join-Path $packageDir 'data\state\recovery-state.json' }
 function Get-RecoveryBoot { return (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture) }
-function Get-RecoveryProcess([int]$processId) {
-    $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $processId) -ErrorAction SilentlyContinue
+function Get-RecoveryProcess([int]$processId, $p = $null) {
+    if (-not $p -or $p.ProcessId -ne $processId) {
+        $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $processId) -ErrorAction SilentlyContinue
+    }
     if ($p) { return @{pid=$p.ProcessId;exe=$p.ExecutablePath;createdAt=$p.CreationDate.ToUniversalTime().ToString('o')} }
     return $null
 }
@@ -68,6 +70,7 @@ function Register-LauncherRecovery([string]$packageDir, [string]$configPath, [st
 function Repair-LegacyLauncherConfig([string]$packageDir, [string]$configPath) {
     if (-not (Test-Path -LiteralPath $configPath)) { return }
     $text = (Read-LauncherText $configPath)
+    if ($text -notmatch 'models-smr\.json|chatgpt-api-root|Read-ApiKey\.ps1|model_catalog_json') { return }
     $catalog = Get-RootString $text 'model_catalog_json'
     $base = Get-RootString $text 'openai_base_url'
     $knownCatalog = $catalog -and ($catalog -eq (Join-Path $packageDir 'models-smr.json') -or $catalog -eq (Join-Path $packageDir 'data\cache\models-smr.json'))
@@ -116,11 +119,11 @@ function Stop-LauncherRecordedHelpers([string]$packageDir, [int]$exceptProcessId
     }
     Write-LauncherFile $file '{"version":2,"helpers":[]}'
 }
-function Set-LauncherRecoveryController([string]$packageDir, [string]$session, [int]$processId) {
+function Set-LauncherRecoveryController([string]$packageDir, [string]$session, [int]$processId, $process = $null) {
     $file = Get-RecoveryPath $packageDir
     $state = (Read-LauncherText $file) | ConvertFrom-Json
     if ($state.sessionId -ne $session) { throw 'Recovery session changed during startup.' }
-    $state | Add-Member -NotePropertyName controller -NotePropertyValue (Get-RecoveryProcess $processId) -Force
+    $state | Add-Member -NotePropertyName controller -NotePropertyValue (Get-RecoveryProcess $processId $process) -Force
     Write-LauncherFile $file ($state | ConvertTo-Json -Depth 5)
 }
 function Set-LauncherRecoveryOwner([string]$packageDir, [string]$session, [int]$processId) {
@@ -166,7 +169,7 @@ function Set-LauncherRecoveryClient([string]$packageDir, [string]$session, $proc
     $file = Get-RecoveryPath $packageDir
     $state = (Read-LauncherText $file) | ConvertFrom-Json
     if ($state.sessionId -ne $session) { throw 'Recovery session changed during startup.' }
-    $state | Add-Member -NotePropertyName client -NotePropertyValue (Get-RecoveryProcess $process.ProcessId) -Force
+    $state | Add-Member -NotePropertyName client -NotePropertyValue (Get-RecoveryProcess $process.ProcessId $process) -Force
     Write-LauncherFile $file ($state | ConvertTo-Json -Depth 5)
 }
 function Wait-LauncherNativeClient([string]$packageDir, [string]$session, $controller, [int]$idleTimeoutMs = 120000, [int]$startupTimeoutMs = 180000) {
@@ -196,11 +199,11 @@ function Wait-LauncherNativeClient([string]$packageDir, [string]$session, $contr
         }
         if ($native -and $native.session -eq $session) {
             if ($native.controllerPid -and [int]$native.controllerPid -ne $recordedController) {
-                $actual = Get-Process -Id ([int]$native.controllerPid) -ErrorAction SilentlyContinue
+                $actual = Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$native.controllerPid) -ErrorAction SilentlyContinue
                 if ($actual) {
-                    Set-LauncherRecoveryController $packageDir $session $actual.Id
+                    Set-LauncherRecoveryController $packageDir $session $actual.ProcessId $actual
                     Add-RouterHelper $packageDir $actual (Join-Path $packageDir 'src\native-session.mjs')
-                    $recordedController = $actual.Id
+                    $recordedController = $actual.ProcessId
                 }
             }
             if ($native.pid -and [int]$native.pid -ne $clientPid) {
@@ -208,6 +211,7 @@ function Wait-LauncherNativeClient([string]$packageDir, [string]$session, $contr
                 if ($client) {
                     Set-LauncherRecoveryClient $packageDir $session $client
                     $clientPid = [int]$native.pid
+                    if ($native.ready) { return $client }
                 }
             }
             if ($native.ready -and $clientPid) {

@@ -33,7 +33,8 @@ export class NonGptAdapter {
     if (typeof name !== 'string' || !name) throw new Error('Tool name is missing');
     const key = custom || namespace ? alias(name, namespace) : name;
     const meta = { name, namespace, custom };
-    if (this.mapping.has(key) && JSON.stringify(this.mapping.get(key)) !== JSON.stringify(meta)) throw new Error('Ambiguous tool definition');
+    const existing = this.mapping.get(key);
+    if (existing && (existing.name !== name || existing.namespace !== namespace || existing.custom !== custom)) throw new Error('Ambiguous tool definition');
     this.mapping.set(key, meta);
     return key;
   }
@@ -79,6 +80,7 @@ export class NonGptAdapter {
     if (releaseOriginal) this.original = null;
     validateNonGptCompaction(original);
     const data = releaseOriginal ? { ...original } : structuredClone(original);
+    let hasCheckpoint = false;
     const carriers = [], removedIds = new Set(), renames = new Map();
     if (Array.isArray(data.input)) {
       data.input = data.input.flatMap(value => {
@@ -95,6 +97,18 @@ export class NonGptAdapter {
             : ['text', 'input_text'].includes(part?.type) ? { ...part, type: 'output_text' } : part);
           if (content.length && content.every(part => part?.type === 'output_text' && typeof part.text === 'string'))
             return [{ type: 'message', role: 'assistant', content, ...(item.id && { id: item.id }), ...(item.phase && { phase: item.phase }) }];
+        }
+        if (item?.type === 'compaction') {
+          // Only the GPT path can reuse the opaque bytes. Keep a public
+          // summary in its original position, never promote it to instructions.
+          hasCheckpoint = true;
+          if (item.id) removedIds.add(item.id);
+          const summary = item.summary ?? item.content ?? item.text;
+          const content = (Array.isArray(summary) ? summary : [summary])
+            .map(part => typeof part === 'string' ? part : part?.text)
+            .filter(text => typeof text === 'string' && text.trim())
+            .map(text => ({ type: 'output_text', text }));
+          return content.length ? [{ type: 'message', role: 'assistant', content }] : [];
         }
         if (item?.type === 'configuration_update') {
           // Native GPT keeps these controls in history for prompt caching.
@@ -120,7 +134,11 @@ export class NonGptAdapter {
         if (item.id) removedIds.add(item.id);
         return [];
       });
-      data.input = data.input.filter(x => !(x?.type === 'item_reference' && removedIds.has(x.id)));
+      if (removedIds.size) data.input = data.input.filter(x => !(x?.type === 'item_reference' && removedIds.has(x.id)));
+      if (hasCheckpoint && !data.input.some(item => item?.role === 'user' && item.content?.length ||
+          ['custom_tool_call_output','function_call_output'].includes(item?.type))) {
+        throw Object.assign(new Error('Restore readable context by sending a message with the next task. The GPT checkpoint contains no portable request.'), { status: 400, code: 'incompatible_compacted_history' });
+      }
     }
     if (carriers.length || data.tools) data.tools = this.tools(mergeTools([...carriers, ...(data.tools || [])]));
     if (data.reasoning && Object.hasOwn(data.reasoning, 'context')) {
@@ -132,9 +150,6 @@ export class NonGptAdapter {
       if (!item || typeof item !== 'object') continue;
       const originalId = item.id;
       delete item.internal_chat_message_metadata_passthrough;
-      if (item.type === 'compaction') {
-        throw Object.assign(new Error('This history contains an opaque GPT compaction block. Restore readable context before switching to a non-GPT model.'), { status: 400, code: 'incompatible_compacted_history' });
-      }
       if (item.type === 'custom_tool_call') {
         item.type = 'function_call'; item.name = this.historyName(item.name, item.namespace, true);
         let input = item.input;

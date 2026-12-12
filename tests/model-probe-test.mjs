@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { GatewaySources } from '../src/gateway-sources.mjs';
-import { probeModels, probeLevels } from '../src/model-probe.mjs';
+import { probeModels, probeLevels, measuredCapacity, contextTiers } from '../src/model-probe.mjs';
 import { contextKey } from '../src/model-context.mjs';
 import { startConsole } from '../src/console.mjs';
 import { saveSettings, readSettings, publicSettings, overrideKey } from '../src/settings.mjs';
@@ -18,7 +18,7 @@ const ids = ['Vendor/new', 'Vendor/chat-only', 'Vendor/legacy', 'Vendor/known-ef
   'Vendor/ignored-effort', 'Vendor/schema-only', 'Vendor/alias-case', 'Vendor/structured-error', 'Vendor/stream-error',
   'Vendor/metadata-thinking', 'Vendor/metadata-efforts', 'Vendor/manual-only', 'GPT/gpt-6.1-sol', 'Vendor/flux-dev'];
 const counts = new Map();
-let catalogs = 0, active = 0, peak = 0, interrupted;
+let allowCapacity = false, detailRequests = 0, catalogs = 0, active = 0, peak = 0, interrupted;
 const server = http.createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
   if (req.url.endsWith('/models')) {
@@ -31,13 +31,27 @@ const server = http.createServer(async (req, res) => {
     })) }));
     return;
   }
+  if (req.method === 'GET' && req.url.includes('/models/')) {
+    detailRequests++;
+    const id = decodeURIComponent(req.url.split('/models/')[1]);
+    res.end(JSON.stringify(['Vendor/new', 'Vendor/known-effort'].includes(id) ? { id, max_input_tokens: '1M' } : { id }));
+    return;
+  }
   const parts = [];
   for await (const part of req) parts.push(part);
   const body = JSON.parse(Buffer.concat(parts)), id = body.model;
   assert(!req.url.includes('/images/'), 'Capability discovery generated an image');
-  assert.equal(body.input || body.messages?.[0]?.content, 'Reply only OK.');
-  assert.equal(body.max_output_tokens ?? body.max_tokens, 16);
-  assert.equal(body.reasoning?.effort || body.reasoning_effort, 'invalid_probe', 'Discovery sent a generation request for a valid effort');
+  const text = body.input || body.messages?.[0]?.content;
+  if (text.startsWith(' x')) {
+    assert(allowCapacity, 'Refresh must not send long prompts');
+    const input_tokens = text.length / 2 + 6;
+    res.end(JSON.stringify({ status: 'completed', usage: { input_tokens } }));
+    return;
+  }
+  assert.equal(text, '1');
+  assert.equal(body.max_output_tokens ?? body.max_tokens, body.input ? 16 : 1);
+  const effort = body.reasoning?.effort || body.reasoning_effort;
+  assert(['low','medium','high','xhigh','max','invalid_probe'].includes(effort));
   counts.set(id, (counts.get(id) || 0) + 1);
   active++; peak = Math.max(peak, active);
   res.once('close', () => { active--; });
@@ -45,8 +59,9 @@ const server = http.createServer(async (req, res) => {
   if (id === 'Vendor/interrupted') { interrupted?.(); return; }
   const reject = (status, error) => { res.writeHead(status); res.end(JSON.stringify({ error })); };
   if (id === 'Vendor/chat-only' && req.url.endsWith('/responses')) return reject(404, { message: 'Cannot POST /v1/responses' });
-  if (id === 'Vendor/ignored-effort') {
-    res.end(JSON.stringify({ status: 'completed', reasoning: { effort: 'invalid_probe' }, usage: { output_tokens_details: { reasoning_tokens: 20 } } }));
+  if (id === 'Vendor/ignored-effort' || (id !== 'Vendor/schema-only' &&
+      (id === 'Vendor/alias-case' ? ['low','high','xhigh'] : ['low','high','max']).includes(effort))) {
+    res.end(JSON.stringify(body.input ? { status: 'completed' } : { choices: [{ finish_reason: 'length' }] }));
     return;
   }
   if (id === 'Vendor/schema-only') return reject(400, { message: 'unknown variant, expected one of none, low, medium, high, xhigh, max' });
@@ -81,36 +96,54 @@ try {
   assert.deepEqual(probeLevels({ error: { message: 'level invalid_probe not supported, valid levels: low, high, max (minimal and medium aliases are accepted)' } }), ['low', 'high', 'max']);
   assert.deepEqual(probeLevels({ error: { message: 'complexity invalid; valid values: none, low, high, ultra' } }, 'complexity'), ['low', 'high']);
   assert.deepEqual(probeLevels({ error: { message: 'quality invalid; valid values: standard, hd' } }, 'quality'), ['standard', 'hd']);
+  assert.deepEqual(contextTiers, [32000,64000,128000,256000,384000,512000,640000,768000,896000,1000000]);
+  for (const limit of contextTiers) {
+    let requests = 0;
+    const result = await measuredCapacity(async ({input}) => {
+      requests++;
+      const tokens = input.length / 2 + 6;
+      return tokens + 16 > limit ? { status: 400, data: { error: { code: 'context_length_exceeded' } } }
+        : { status: 200, data: { status: 'completed', usage: { input_tokens: tokens } } };
+    });
+    assert.equal(result, limit); assert(requests <= 5);
+  }
+  for (const bad of [{ status: 429 }, { status: 502 }, { status: 200, data: { status: 'completed', usage: { input_tokens: 100 } } }]) {
+    await assert.rejects(measuredCapacity(async ({input}) => input.length === 512 ?
+      { status: 200, data: { status: 'completed', usage: { input_tokens: 256 } } } : bad));
+  }
   await pool.discover();
   await probeModels(pool);
   let records = JSON.parse(fs.readFileSync(file)).entries;
   const record = id => records[contextKey(base, id)];
   for (const id of ['Vendor/new', 'Vendor/chat-only', 'Vendor/legacy', 'Vendor/structured-error', 'Vendor/stream-error']) {
     assert.deepEqual(record(id).strengths.reasoning.levels, ['low', 'high', 'max']);
-    assert.equal(record(id).strengths.reasoning.source, 'model-validation');
-    assert.equal(counts.get(id), id === 'Vendor/chat-only' ? 2 : 1);
+    assert.equal(record(id).strengths.reasoning.source, 'effort-requests');
+    assert.equal(counts.get(id), id === 'Vendor/chat-only' ? 6 : 5);
   }
   for (const id of ['Vendor/ignored-effort', 'Vendor/schema-only']) {
     assert.equal(record(id).strengths.reasoning.status, 'unknown');
-    assert.equal(counts.get(id), 1);
+    assert.equal(counts.get(id), id === 'Vendor/ignored-effort' ? 6 : 5);
   }
   assert.deepEqual(record('Vendor/alias-case').strengths.reasoning.levels, ['low', 'high', 'xhigh']);
   assert.deepEqual(record('Vendor/metadata-thinking').strengths.reasoning.levels, ['low', 'high', 'max']);
   assert.deepEqual(record('Vendor/metadata-efforts').strengths.reasoning.levels, ['low', 'high', 'xhigh']);
   for (const id of ['Vendor/known-effort', 'Vendor/with-known', 'Vendor/metadata-thinking', 'Vendor/metadata-efforts', 'Vendor/manual-only', 'GPT/gpt-6.1-sol', 'Vendor/flux-dev']) assert(!counts.has(id));
   assert.equal(record('Vendor/manual-only').strengths?.reasoning, undefined, 'A manual setting became a shared model capability');
-  assert.equal(record('Vendor/with-known').capacity, 900000);
-  assert.equal(record('Vendor/new').capacity, 262000);
+  assert.equal(record('Vendor/with-known').capacity, 1000000);
+  assert.equal(record('Vendor/new').capacity, 1000000);
   assert.equal(record('Vendor/legacy').capacity, 262000);
   assert.equal(readSettings(root).contextOverrides[overrideKey('default', 'Vendor/legacy')], 500000, 'A missing capacity cannot reset a manual window');
   assert(peak > 1 && peak <= 4);
-  const before = [...counts];
+  assert.equal(record('Vendor/known-effort').capacity, 262000);
+  assert.equal(detailRequests, 0);
+  const before = [...counts], lookups = detailRequests;
   await pool.discover(); await probeModels(pool);
+  assert.equal(detailRequests, lookups);
   assert.deepEqual([...counts], before, 'A completed validation ran again');
   ids.push('Vendor/added');
   await pool.discover(); await probeModels(pool);
   for (const [id, count] of before) assert.equal(counts.get(id), count);
-  assert.equal(counts.get('Vendor/added'), 1);
+  assert.equal(counts.get('Vendor/added'), 5);
   ids.push('Vendor/interrupted');
   await pool.discover();
   const controller = new AbortController(), started = new Promise(resolve => { interrupted = resolve; });
@@ -135,13 +168,26 @@ try {
   const configured = state.models.find(model => model.name === 'Vendor/new');
   assert.equal(configured.capacity, 64000); assert.equal(configured.limit, 2000000); assert.equal(configured.effective, 1900000);
   assert.deepEqual(configured.strengths.reasoning.levels, ['low', 'high']);
+  const measured = state.models.find(model => model.name === 'Vendor/with-known');
+  assert.equal(measured.capacity, 1000000); assert.equal(measured.limit, 500000); assert.equal(measured.effective, 475000);
+  allowCapacity = true;
+  const test = await api('capacity', { id: measured.id, revision: state.settings.revision });
+  assert.deepEqual(await test.json(), { capacity: 1000000 });
+  const checked = (await (await api('state')).json()).models.find(model => model.id === measured.id);
+  assert.equal(checked.capacity, 1000000); assert.equal(checked.limit, 500000);
+  assert.equal((await api('capacity', { id: configured.id, revision: state.settings.revision })).status, 200);
+  assert.equal((await api('capacity', { id: measured.id, revision: state.settings.revision })).status, 200);
+  allowCapacity = false;
+  const manual = (await (await api('state')).json()).models.find(model => model.id === configured.id);
+  assert.equal(manual.capacity, 64000); assert.equal(manual.detectedCapacity, 1000000);
+  assert.equal(manual.limit, 2000000);
   const previousCatalogs = catalogs;
   state = await (await api('settings', { ...state.settings, providers: [...state.settings.providers,
     { id: 'p_12345678', name: 'Added', baseUrl: base, apiKey: 'another-fixture-key', enabled: true }] })).json();
   assert.equal(state.models.length, ids.length * 2); assert(catalogs > previousCatalogs);
   assert.deepEqual(state.models.find(model => model.name === 'Vendor/manual-only' && model.providerId === 'default').strengths.reasoning.levels, ['medium']);
   assert.deepEqual(state.models.find(model => model.name === 'Vendor/manual-only' && model.providerId === 'p_12345678').strengths.reasoning.levels, ['low', 'high', 'max']);
-  console.log(JSON.stringify({ passed: true, checks: ['native levels from metadata and per-model validation', 'aliases excluded', 'global schema enums stay unknown', 'legacy result upgrades once', 'single validation per new model', 'no valid-effort generation calls', 'bounded parallel requests', 'GPT exclusion', 'Chat fallback', 'manual capability and context edits', 'automatic source discovery'] }));
+  console.log(JSON.stringify({ passed: true, checks: ['native levels from metadata and per-model validation', 'aliases excluded', 'global schema enums stay unknown', 'legacy result upgrades once', 'single validation per new model', 'five short effort requests', 'all ten binary search outcomes', 'truncation and rate limits rejected', 'bounded parallel requests', 'GPT exclusion', 'Chat fallback', 'manual capability and context edits', 'automatic source discovery'] }));
 } finally {
   await consoleServer?.close(); await pool.close(); await new Promise(resolve => server.close(resolve));
   assert(root.startsWith(path.join(os.tmpdir(), 'chatgpt-model-probe-')));

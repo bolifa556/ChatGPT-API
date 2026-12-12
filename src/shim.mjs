@@ -16,7 +16,7 @@ import { decodedStream, ssePackets, encodeSse, isSseControl } from './sse.mjs';
 import { forwardImages, imageOnlyModel, imageCapabilities } from './image-compat.mjs';
 import { ResponseImages, restoreHostedImageHistory } from './responses-images.mjs';
 import { NativeWebSearch } from './native-web-search.mjs';
-import { contextFields, rememberContexts, contextKey, applyContext } from './model-context.mjs';
+import { rememberContexts, contextKey, applyContext } from './model-context.mjs';
 import { officialDispatcherFor, readEncodedBody, outgoingBody, writeChunk, writeWebSocket, relayClose,
   requestWithAbort as request, protocolError, releaseResponseBody, drainResponseTail, RESPONSE_TIMEOUTS, MAX_REQUEST_BYTES,
   gatewayResponseHeaders, FORWARDED_NATIVE_HEADERS, normalizeGatewayTransport, gatewayDispatcherFor,
@@ -62,14 +62,18 @@ const mediaDispatcher = transport === 'direct' ? gatewayDispatcher : gatewayDisp
 const officialDispatcher = officialDispatcherFor(officialProxy);
 const officialWebSocketAgent = officialProxy ? new HttpsProxyAgent(officialProxy) : undefined;
 const sourceId = crypto.createHash('sha256').update(gatewayBase + '\n' + (env.API_KEY || '')).digest('hex');
-const buildHash = crypto.createHash('sha256');
-for (const name of ['shim.mjs','history-compat.mjs','non-gpt-compat.mjs','sse.mjs','chat-compat.mjs','image-compat.mjs','responses-images.mjs','native-web-search.mjs','search-compat.mjs','model-context.mjs','model-strength.mjs','transport.mjs','response-state.mjs','diagnostics.mjs','settings.mjs','gateway-sources.mjs']) buildHash.update(fs.readFileSync(path.join(dir, name)));
-for (const name of ['model-contexts.json', 'model-template.json']) {
-  if (fs.existsSync(path.join(root, 'assets', name))) buildHash.update(fs.readFileSync(path.join(root, 'assets', name)));
+const preparingLauncher = process.argv.includes('--prepare') && process.argv.includes('--launcher');
+function routerBuildId() {
+  const buildHash = crypto.createHash('sha256');
+  for (const name of ['shim.mjs','history-compat.mjs','non-gpt-compat.mjs','sse.mjs','chat-compat.mjs','image-compat.mjs','responses-images.mjs','native-web-search.mjs','search-compat.mjs','model-context.mjs','model-strength.mjs','transport.mjs','response-state.mjs','diagnostics.mjs','settings.mjs','gateway-sources.mjs']) buildHash.update(fs.readFileSync(path.join(dir, name)));
+  for (const name of ['model-contexts.json', 'model-template.json']) {
+    if (fs.existsSync(path.join(root, 'assets', name))) buildHash.update(fs.readFileSync(path.join(root, 'assets', name)));
+  }
+  return buildHash.digest('hex');
 }
-const buildId = buildHash.digest('hex');
+const buildId = preparingLauncher ? undefined : routerBuildId();
 const cachePath = path.join(cacheDir, 'catalog-state.json');
-cleanManagedLogs(root);
+if (!preparingLauncher) cleanManagedLogs(root);
 const debug = process.env.CHATGPT_API_DEBUG === '1';
 const log = createDiagnosticLog(path.join(dataDir, 'logs', 'shim.log'), {
   sanitize: text => redact(text, sources.settings, [env.API_KEY, ...sources.secrets]),
@@ -78,7 +82,8 @@ const CACHE_MAX_AGE = 24 * 60 * 60 * 1000;
 let catalog = { official: [], gatewayIds: [], gatewayModels: [], gatewayAt: null, officialAt: null, sourceId };
 let status = { gateway: { ready: false }, official: { ready: false } };
 let refreshInFlight;
-let observedClientVersion, configuredVersionAtObservation;
+let observedClientVersion, configuredVersionAtObservation, nativeCatalogVersion;
+let officialIds;
 const controllers = new Set();
 const nativeSearch = new NativeWebSearch(sources);
 export let routerReady;
@@ -94,7 +99,8 @@ const validClientVersion = version => typeof version === 'string' && /^\d+\.\d+\
 function currentClientVersion() {
   const configured = readJson(path.join(dataDir, 'state', 'route-state.json'), runtime).clientVersion;
   if (configured === configuredVersionAtObservation && validClientVersion(observedClientVersion)) return observedClientVersion;
-  return validClientVersion(configured) ? configured : null;
+  if (validClientVersion(configured)) return configured;
+  return configured === '' && validClientVersion(nativeCatalogVersion) ? nativeCatalogVersion : null;
 }
 function loadCatalog() {
   const saved = readJson(cachePath, {});
@@ -105,14 +111,16 @@ function loadCatalog() {
   }
   const native = readJson(path.join(codexHome, 'models_cache.json'), {});
   if (Array.isArray(native.models) && native.models.length) catalog.official = native.models;
-  if (saved.accountIdentity === accountIdentity() && saved.official?.length &&
-      Date.parse(saved.officialAt || '') > Date.parse(native.fetched_at || '')) {
+  if (catalog.official.length) nativeCatalogVersion = native.client_version;
+  if (saved.official?.length && (!catalog.official.length ||
+      Date.parse(saved.officialAt) > Date.parse(native.fetched_at)) && saved.accountIdentity === accountIdentity()) {
     catalog.official = saved.official; catalog.officialAt = saved.officialAt;
+    catalog.officialClientVersion = saved.officialClientVersion;
   }
-  if (!catalog.official.length && saved.accountIdentity === accountIdentity() && saved.official?.length) {
-    catalog.official = saved.official; catalog.officialAt = saved.officialAt;
-  }
-  return { sourceId: saved.sourceId, configurationId: saved.configurationId, status: saved.status };
+  officialIds = new Set(catalog.official.map(m => m.slug));
+  const current = saved.configurationId === sources.revision && saved.gatewayIds?.length === catalog.gatewayIds.length &&
+    catalog.gatewayIds.every((id, index) => id === saved.gatewayIds[index]);
+  return { sourceId: saved.sourceId, current, status: saved.status };
 }
 function saveCatalog() {
   atomic(cachePath, { ...catalog, sourceId, configurationId: sources.revision, accountIdentity: accountIdentity(), checkedAt: new Date().toISOString(), status });
@@ -120,6 +128,7 @@ function saveCatalog() {
 function acceptOfficialCatalog(data, clientVersion) {
   if (!Array.isArray(data.models) || !data.models.length) throw new Error('Official model response has no catalog');
   catalog.official = data.models;
+  officialIds = new Set(data.models.map(m => m.slug));
   catalog.officialAt = new Date().toISOString();
   catalog.officialClientVersion = clientVersion;
   status.official = { ready: true, checkedAt: catalog.officialAt, models: data.models.length, clientVersion };
@@ -133,12 +142,15 @@ async function fetchJson(url, headers, dispatcher, timeout = 12000, signal) {
 }
 async function refreshCatalog() {
   if (refreshInFlight) return refreshInFlight;
+  const controller = new AbortController();
+  const { signal } = controller;
+  controllers.add(controller);
   refreshInFlight = (async () => {
     await Promise.all([
       (async () => {
         if (!gatewayEnabled) { status.gateway = { ready: false, enabled: false }; return; }
         try {
-          status.gateway = await sources.discover();
+          status.gateway = await sources.discover({ signal });
           catalog.gatewayModels = sources.models;
           catalog.gatewayIds = sources.models.map(model => model.id);
           catalog.gatewayAt = sources.sources.map(source => source.checkedAt).sort().at(-1) || null;
@@ -153,7 +165,7 @@ async function refreshCatalog() {
           const version = currentClientVersion();
           if (!version) throw new Error('Native client version is unavailable; reopen the launcher after native client initialization.');
           const headers = { authorization: 'Bearer ' + a.token, ...(a.accountId ? { 'chatgpt-account-id': a.accountId } : {}) };
-          const data = await fetchJson(officialBase + '/models?client_version=' + encodeURIComponent(version), headers, officialDispatcher);
+          const data = await fetchJson(officialBase + '/models?client_version=' + encodeURIComponent(version), headers, officialDispatcher, 12000, signal);
           // A native model-list request can finish while this refresh is in flight.
           if (catalog.official === startingCatalog) acceptOfficialCatalog(data, version);
         } catch (e) {
@@ -161,43 +173,44 @@ async function refreshCatalog() {
         }
       })(),
     ]);
+    if (signal.aborted) return;
     saveCatalog();
     writeDesktopCatalog();
     if (gatewayEnabled && !status.gateway.ready) log('catalog gateway ' + JSON.stringify(status.gateway));
     if (mode === 'mixed' && !status.official.ready) log('catalog official ' + JSON.stringify(status.official));
-  })().finally(() => { refreshInFlight = null; });
+  })().finally(() => { controllers.delete(controller); refreshInFlight = null; });
   return refreshInFlight;
 }
+let preparedModelIds;
 function writeDesktopCatalog() {
   const levelsPath = path.join(cacheDir, 'reasoning-levels.json');
-  let levels = readJson(levelsPath, readJson(path.join(root, 'assets', 'reasoning-levels.json')));
+  let levels;
   const reasoningSource = catalog.official.find(m => m.slug === 'gpt-6-sol');
   if (reasoningSource?.supported_reasoning_levels?.length) {
     levels = { source_model: reasoningSource.slug, default_reasoning_level: reasoningSource.default_reasoning_level,
       supported_reasoning_levels: reasoningSource.supported_reasoning_levels };
     atomic(levelsPath, levels);
   }
-  const fallback = readJson(path.join(root, 'assets', 'model-template.json'), {}).models || [];
-  const template = catalog.official.find(m => m.slug === 'gpt-6-sol') || catalog.official[0] || fallback[0];
+  levels ??= readJson(levelsPath) ?? readJson(path.join(root, 'assets', 'reasoning-levels.json'));
+  const template = reasoningSource || catalog.official[0] || readJson(path.join(root, 'assets', 'model-template.json'))?.models?.[0];
   if (!template || !levels?.supported_reasoning_levels?.length) throw new Error('Model template is missing');
-  const officialIds = new Set(catalog.official.map(m => m.slug));
-  const gatewayById = new Map(catalog.gatewayModels.map(model => [model.id, model]));
+  const gatewayById = sources.modelsById;
   const profiles = gatewayEnabled ? sources.profiles() : [];
   const compareNames = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' }).compare;
   const gatewayPriority = mode === 'mixed' ? Math.max(0, ...catalog.official.map(m => Number(m.priority) || 0)) + 1 : 1;
   const imageOnlyIds = new Set(catalog.gatewayModels.filter(imageOnlyModel).map(m => m.id));
-  const contexts = new Map();
-  for (const profile of profiles) contexts.set(profile.id, rememberContexts({ file: path.join(cacheDir, 'model-contexts.json'), base: profile.baseUrl,
-    models: catalog.gatewayModels.filter(model => (model._providerId || 'default') === profile.id && !imageOnlyIds.has(model.id)).map(model => ({ ...model, id: model._upstreamId || model.id })),
-    official: catalog.official, known: readJson(path.join(root, 'assets/model-contexts.json'), {}), write: atomic }));
+  const contexts = gatewayEnabled && rememberContexts({ file: path.join(cacheDir, 'model-contexts.json'), pool: sources,
+    models: catalog.gatewayModels.filter(model => !imageOnlyIds.has(model.id)), write: atomic });
   const gateway = (gatewayEnabled ? catalog.gatewayIds : []).filter(id => !imageOnlyIds.has(id) && (mode === 'gateway' || !officialIds.has(id))).sort(compareNames).map((id, index) => {
     const upstream = gatewayById.get(id);
     const originalId = upstream?._upstreamId || id, profile = sources.profile(upstream?._providerId || 'default');
     const leaf = originalId.split('/').at(-1);
     const gpt = isGptModel(originalId);
     const native = gpt ? catalog.official.find(m => m.slug?.toLowerCase() === leaf.toLowerCase()) : null;
-    const model = structuredClone(native || template);
-    const key = overrideKey(profile.id, originalId), record = contexts.get(profile.id)?.entries[contextKey(profile.baseUrl, originalId)];
+    // Only replace top-level fields. Keep the native instruction trees shared
+    // until serialization instead of cloning them for every model.
+    const model = { ...(native || template) };
+    const key = overrideKey(profile.id, originalId), record = contexts.entries[contextKey(profile.baseUrl, originalId)];
     applyContext(model, record, { override: sources.settings.contextOverrides[key], capacity: sources.settings.modelCapacities[key] });
     const strengths = modelStrengths(upstream, catalog.official, record?.strengths, sources.settings.strengthOverrides[key]);
     // ModelInfo accepts a closed effort enum. Keep native additions from the
@@ -210,7 +223,7 @@ function writeDesktopCatalog() {
     Object.assign(model, { slug: id, display_name: profiles.length > 1 || profile.id !== 'default' ? originalId + ' · ' + profile.name : id,
       description: 'API · ' + profile.name, priority: gatewayPriority + index,
       visibility: 'list', supported_in_api: true,
-      supported_reasoning_levels: reasoning.map(effort => structuredClone(descriptions.find(item => item.effort === effort) || { effort, description: '' })),
+      supported_reasoning_levels: reasoning.map(effort => descriptions.find(item => item.effort === effort) || { effort, description: '' }),
       default_reasoning_level: reasoning.includes(preferred) ? preferred : reasoning.includes(strengths.reasoning.highest) ? strengths.reasoning.highest : reasoning.at(-1) || null, comp_hash: null });
     // OpenAI-compatible model lists commonly contain IDs only. GPT still accepts
     // the native priority request; missing catalog fields must not hide it.
@@ -222,21 +235,24 @@ function writeDesktopCatalog() {
     const speedTiers = requestFast ? [{ id: 'priority', name: 'Fast', description: requestUltrafast ? '2x speed, increased usage'
       : 'Request priority processing; availability and usage depend on the gateway.' }] : [];
     if (requestUltrafast) speedTiers.push({ id: 'ultrafast', name: 'Ultrafast', description: 'The fastest available responses for latency-sensitive work.' });
-    model.service_tiers = gpt ? structuredClone(upstream?.service_tiers ?? speedTiers) : [];
-    model.additional_speed_tiers = gpt ? structuredClone(upstream?.additional_speed_tiers ??
-      (requestUltrafast ? ['fast', 'ultrafast'] : requestFast ? ['fast'] : [])) : [];
+    model.service_tiers = gpt ? upstream?.service_tiers ?? speedTiers : [];
+    model.additional_speed_tiers = gpt ? upstream?.additional_speed_tiers ??
+      (requestUltrafast ? ['fast', 'ultrafast'] : requestFast ? ['fast'] : []) : [];
     // Let the native client assemble all instruction sections for every model.
     // Only the wire/tool capabilities required by the converter differ.
     if (!gpt) Object.assign(model, { use_responses_lite: false, tool_mode: 'code_mode_only', shell_type: 'unified_exec', apply_patch_tool_type: 'freeform' });
     return model;
   });
-  atomic(path.join(cacheDir, 'models-gateway.json'), { models: gateway });
-  atomic(path.join(cacheDir, 'models-smr.json'), { models: [...(mode === 'mixed' ? catalog.official : []), ...(gatewayEnabled ? gateway : [])] });
+  const gatewayText = JSON.stringify({ models: gateway }, null, 2) + '\n';
+  atomic(path.join(cacheDir, 'models-gateway.json'), gatewayText);
+  const desktop = mode === 'mixed' ? [...catalog.official, ...gateway] : gateway;
+  atomic(path.join(cacheDir, 'models-smr.json'), desktop === gateway ? gatewayText : { models: desktop });
+  if (preparingLauncher) preparedModelIds = desktop.map(model => model.slug);
 }
 function route(model) {
   if (!model) throw Object.assign(new Error('The request does not identify a model.'), { status: 400, code: 'missing_model' });
-  if (mode === 'mixed' && catalog.official.some(m => m.slug === model)) return 'official';
-  if (gatewayEnabled && catalog.gatewayIds.includes(model)) return 'gateway';
+  if (mode === 'mixed' && officialIds.has(model)) return 'official';
+  if (gatewayEnabled && sources.modelsById.has(model)) return 'gateway';
   throw Object.assign(new Error('Unknown model: ' + model + '. Refresh the model list; this request was not forwarded.'), { status: 400, code: 'unknown_model' });
 }
 function historyForTarget(payload, which, { nativeTools = false, flattenConfiguration = false } = {}) {
@@ -594,7 +610,7 @@ async function handleHttp(req, res) {
     if (req.method !== 'POST') throw Object.assign(new Error('Native search requires POST.'), { status: 405, code: 'invalid_search_method' });
     const body = parseRequest(incoming.decoded.toString('utf8'));
     incoming = null;
-    const which = route(body.model), gateway = which === 'gateway' ? sources.target(body.model, catalog.gatewayModels) : null;
+    const which = route(body.model), gateway = which === 'gateway' ? sources.target(body.model) : null;
     const controller = new AbortController(); controllers.add(controller);
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
     let upstream;
@@ -634,7 +650,7 @@ async function handleHttp(req, res) {
             || selected?.providerId === profile.id && selected.modelId === original) ? { ...model, type: 'image' } : model;
         }),
         resolveGateway: model => {
-          const selected = sources.target(model.id, catalog.gatewayModels);
+          const selected = sources.target(model.id);
           return { ...selected, strengths: sources.settings.imageStrengths[overrideKey(selected.profile.id, selected.model)],
             env: { ...env, IMAGE_EDIT_FORMAT: selected.profile.imageEditFormat } };
         },
@@ -651,7 +667,7 @@ async function handleHttp(req, res) {
   }
   let parsed = parseRequest(incoming.decoded.toString('utf8'));
   const model = parsed.model, which = route(model);
-  const gateway = which === 'gateway' ? sources.target(model, catalog.gatewayModels) : null;
+  const gateway = which === 'gateway' ? sources.target(model) : null;
   const controller = new AbortController(); controllers.add(controller);
   res.on('close', () => { if (!res.writableEnded) controller.abort(); });
   const started = Date.now();
@@ -748,13 +764,15 @@ async function handleHttp(req, res) {
 const savedCatalog = loadCatalog();
 if (process.argv.includes('--prepare')) {
   try {
-    const gatewayCacheComplete = savedCatalog.configurationId === sources.revision &&
-      catalog.gatewayIds.length > 0 && sources.sources.length === sources.profiles().length;
+    // loadCached already matches every enabled source by ID, URL, key and age.
+    // A local preference edit does not invalidate the provider's model list.
+    const gatewayCacheComplete = catalog.gatewayIds.length > 0 && sources.sources.length === sources.profiles().length;
     const deferred = process.argv.includes('--cached') && (!gatewayEnabled || gatewayCacheComplete) &&
       (mode !== 'mixed' || catalog.official.length);
     if (deferred) {
-      status = { gateway: { ...savedCatalog.status?.gateway, ready: gatewayEnabled && catalog.gatewayIds.length > 0, cached: true },
+      status = { gateway: { ...(savedCatalog.current && savedCatalog.status?.gateway), ready: gatewayEnabled && catalog.gatewayIds.length > 0, cached: true },
         official: { ...savedCatalog.status?.official, ready: mode === 'mixed' && catalog.official.length > 0, cached: true } };
+      if (gatewayEnabled && !savedCatalog.current) saveCatalog();
     } else await refreshCatalog();
     const gatewayAvailable = catalog.gatewayIds.length && Date.now() - Date.parse(catalog.gatewayAt) < CACHE_MAX_AGE;
     if (gatewayEnabled && !gatewayAvailable) {
@@ -764,7 +782,9 @@ if (process.argv.includes('--prepare')) {
       saveCatalog();
     }
     if (deferred || gatewayEnabled && !gatewayAvailable) writeDesktopCatalog();
-    process.stdout.write(JSON.stringify({ ...health(), refreshOnStart: Boolean(deferred) }) + '\n');
+    const summary = JSON.stringify({ ...health(), refreshOnStart: Boolean(deferred), modelIds: preparedModelIds });
+    // Windows PowerShell decodes native stdout using the local code page.
+    process.stdout.write((preparedModelIds ? summary.replace(/[^\x00-\x7f]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0')) : summary) + '\n');
   } catch (e) { process.stderr.write((e.code === 'gateway_unavailable' ? '[gateway_unavailable] ' : '') + redact(e.message, sources.settings, [env.API_KEY, ...sources.secrets]) + '\n'); process.exitCode = 1; }
   await sources.close(); await gatewayDispatcher.close(); await officialDispatcher.close();
   if (mediaDispatcher !== gatewayDispatcher) await mediaDispatcher.close();
@@ -813,9 +833,9 @@ if (process.argv.includes('--prepare')) {
           return writeWebSocket(client, text);
         if (client.readyState === WebSocket.OPEN) client.send(text, textFrame);
       };
-      const failure = (e, lane) => {
+      const failure = (e, lane, detail) => {
         const value = protocolError(e);
-        if (value.status !== 499) log('WebSocket error ' + JSON.stringify({ connectionId, failure: errorDetails(e) }));
+        if (value.status !== 499) log('WebSocket error ' + JSON.stringify({ connectionId, ...detail, failure: errorDetails(e) }));
         send({ ...value, code: value.error.code, message: value.error.message, ...(lane ? { stream_id: lane } : {}) });
       };
       function rememberGateway(id, body, output, which = 'gateway', { complete = true, connection = null, lane = laneOf(body), gatewayKey, wsRetryAt = 0 } = {}) {
@@ -853,7 +873,7 @@ if (process.argv.includes('--prepare')) {
           }
           const normalized = historyForTarget(event, 'official');
           if (changed || normalized.changed) wire = JSON.stringify(normalized.payload);
-          const trace = { requestId: crypto.randomUUID(), started: Date.now() };
+          const trace = debug && { requestId: crypto.randomUUID(), started: Date.now() };
           queued = { body: context, complete, incremental: Boolean(event.previous_response_id), trace };
           officialPending.push(laneOf(event), queued);
           if (debug) log('WS request ' + JSON.stringify({ connectionId, requestId: trace.requestId, route: 'official',
@@ -1131,7 +1151,7 @@ if (process.argv.includes('--prepare')) {
         const historyMissing = () => Object.assign(new Error('Previous response is not cached on this connection. Retry with the full input history.'), { status: 400, code: 'previous_response_not_found' });
         if (event.previous_response_id && !previous) throw historyMissing();
         const incoming = typeof event.input === 'string' ? [{ role: 'user', content: event.input }] : event.input || [];
-        const gateway = sources.target(event.model ?? previous?.defaults.model, catalog.gatewayModels), key = sources.transportKey(gateway);
+        const gateway = sources.target(event.model ?? previous?.defaults.model), key = sources.transportKey(gateway);
         const switched = selectTarget(lane, key);
         if (switched || previous && previous.gatewayKey !== key) {
           const scoped = withoutTurnState(event);
@@ -1159,7 +1179,7 @@ if (process.argv.includes('--prepare')) {
         const pending = { controller, lane, streamId: event.stream_id, body: context, output: new ResponseOutput(), response: null, nextSequence: 0, interrupted: false, complete, key, binding };
         active.set(lane, pending); controllers.add(controller);
         let upstreamBody;
-        const requestId = crypto.randomUUID(), started = Date.now();
+        const requestId = debug && crypto.randomUUID(), started = Date.now();
         try {
           if (binding && await gatewayNativeResponse(binding, event, previous, context, gateway, pending, raw)) return;
           if (controller.signal.aborted) return;
@@ -1209,9 +1229,7 @@ if (process.argv.includes('--prepare')) {
           // A successful native interrupt owns the terminal acknowledgement;
           // the deliberate HTTP abort must not fail it or a following turn.
           if (pending.interrupted && controller.signal.aborted) return;
-          if (!controller.signal.aborted) log('WS error ' + JSON.stringify({ connectionId, requestId, failure: errorDetails(error), status: error.status,
-            cancelled: controller.signal.aborted, ms: Date.now() - started }));
-          throw error;
+          failure(error, event.stream_id, { requestId: requestId || undefined, status: error.status, ms: Date.now() - started });
         } finally {
           releaseResponseBody(upstreamBody);
           if (pending.response?.id && !gatewayHistory.entries.has(pending.response.id)) responseRoutes.delete(pending.response.id);

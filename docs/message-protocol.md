@@ -141,11 +141,11 @@ Fast 的目录声明与请求转发分别处理。官方目录保持原生元数
 
 GLM、Qwen、DeepSeek、vLLM 可以使用客户端已有的文本压缩流程：客户端自己发压缩请求，模型返回摘要，客户端更新上下文。适配层按普通消息协议转换该请求，没有自建压缩任务、独立摘要提示词或第二份聊天记录。实际验证使用原生 thread/compact/start，并检查压缩事件与后续续聊。
 
-安装版本通过 provider 身份选择压缩流程。启动时官方模型使用 `openai`；网关模型使用保留原生认证的 `chatgpt_api_mixed`，无登录时使用 `chatgpt_api_launcher`，后两者均采用原生文本压缩。启动器在客户端退出后通过原生 `thread/resume` 双向更正对话提供方：网关模型离开错误的 `openai` 绑定，选回官方模型的对话恢复 `openai`。不复制对话、不改原始消息。已加载的对话不能靠更改默认配置立即修复。
+在 Windows 和 macOS 上，三个入口临时使用同一 provider 标识。官方入口保留官方压缩方式，两个 API 入口沿用客户端的文本压缩。切换入口需要完全退出客户端，在混合入口里换模型可以直接续聊。
 
-远程压缩 v2 也会在普通 `/responses` 中发送 `compaction_trigger`，并非只使用 `/responses/compact`。非 GPT 适配层在附件下载和上游调用之前拒绝这种不支持的控制项目，返回 `incompatible_compaction_provider`，提示退出重开修复绑定。官方通道保持原样；不把普通回复伪装成 compaction 项目。
+官方请求保留原始压缩块。转为非 GPT 或 Chat 请求时，适配层只在发出的副本中跳过加密块及其引用，按原顺序保留可读消息、已有明文摘要和工具记录。仅存于加密块中的内容无法传给其他模型。如果没有可用的用户请求或工具结果，返回 `incompatible_compacted_history`，提示补充任务。
 
-官方返回的不可读加密 compaction 状态不能无损转换为非 GPT 可读文本，遇到这种跨厂商历史明确报错，不删除压缩块。在同一对话切换官方与网关模型后，目前需要退出重开，才能保证提供方及压缩方式同步切换。原生 `thread/unsubscribe` 后 `thread/resume` 可在同一控制连接完成切换，但补测发现这会丢失代码执行器状态、重建测试 MCP 并使后台终端会话不再列出，因此不作为静默热切换方案；桌面模型菜单的自动联动尚未接入。HTTP 适配层不能代替客户端选择压缩协议。详见 [修复记录](compaction-incident-2026-09-28.md) 和 [自动切换方案](automatic-provider-switch-design.md)。
+远程压缩指令 `compaction_trigger` 与已经完成的压缩记录不同。非 GPT 模型收到该指令时仍返回 `incompatible_compaction_provider`，防止把控制请求当作普通对话发送。
 
 ## 验证与参考
 

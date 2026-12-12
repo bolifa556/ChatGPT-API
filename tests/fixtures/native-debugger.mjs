@@ -1,5 +1,6 @@
 // A standalone CDP peer. Never starts or attaches to the user's native client.
 import http from 'node:http';
+import fs from 'node:fs';
 import { WebSocketServer } from 'ws';
 
 const [port, scenario] = process.argv.slice(2);
@@ -23,11 +24,16 @@ wss.on('connection', socket => {
       return reply({ error: { message: 'The debugger paused the renderer' } });
     }
     if (call.method === 'Runtime.addBinding') binding = call.params.name;
+    if (scenario === 'context-only' && call.method === 'Runtime.evaluate' &&
+        call.params.expression.includes('"Gateway/model":475000')) notify({ pending: 0, installed: 1 });
     if (call.method === 'Page.addScriptToEvaluateOnNewDocument') {
       if (!binding || call.params.runImmediately !== true || scenario === 'script-error') {
         return reply({ error: { message: 'Fixture document bootstrap failed' } });
       }
       if (scenario !== 'unstarted') notify({ initial: true, pending: scenario === 'partial-module-error' ? 3 : 1, installed: 0 });
+      if (scenario === 'context-only') {
+        fs.writeFileSync(process.argv[4], JSON.stringify({ models: [{ slug: 'Gateway/model', context_window: 500000 }] }));
+      }
       if (scenario === 'module-error') {
         notify({ pending: 0, installed: 0, failure: { code: 'native_module_import_failed', message: 'TypeError: Failed to fetch dynamically imported module', asset: 0 } });
       } else if (scenario === 'partial-module-error') {

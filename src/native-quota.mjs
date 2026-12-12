@@ -15,12 +15,12 @@ import { atomicPrivate } from './settings.mjs';
 import { errorDetails, describeError } from './diagnostics.mjs';
 
 const quotaGuard = /(?<![\w$])([A-Za-z_$][\w$]*)="local"===([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\|\|\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g;
-const quotaAssetRevision = 9;
+const quotaAssetRevision = 10;
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function scopeContextWindow(source, key) {
   if (!source.includes('"tokenUsageInfo"')) return { text: source, count: 0 };
   const identifier = '[A-Za-z_$][\\w$]*';
-  const atoms = new RegExp('(' + identifier + ')=\\(0,' + identifier + '\\.tv\\)\\("tokenUsageInfo"\\)', 'g');
+  const atoms = new RegExp('(' + identifier + ')=\\(0,' + identifier + '\\.(?:tv|t)\\)\\("tokenUsageInfo"\\)', 'g');
   const modelSelector = new RegExp('(' + identifier + ')=\\(0,(' + identifier + ')\\.i1\\)\\((' + identifier + ')\\.u,\\((' + identifier + '),\\{get:(' + identifier + ')\\}\\)=>\\5\\(' + identifier + ',\\4\\)\\?\\.model\\?\\?null\\)', 'g');
   let text = source, count = 0;
   for (const atom of [...source.matchAll(atoms)].reverse()) {
@@ -258,22 +258,33 @@ export function nativeQuotaAssets(archive, cacheFile = '', includeSource = true)
         const source = contents.toString(), adapted = scopeNativeQuota(source, 'quota_probe');
         if (adapted.count || adapted.legacySubmitCount) {
           const supportedFormat = source.includes('export const __webpack_modules__=');
-          if (adapted.contextCount && supportedFormat) {
-            // The context selector lives in a large shared chunk. Register its
-            // factories without running them, and retain only matching ranges.
-            const definitions = source.replaceAll('export const ', 'const ');
-            const modules = runInNewContext(definitions + '\n__webpack_modules__', Object.create(null), { timeout: 1000 });
-            for (const [moduleId, factory] of Object.entries(modules)) {
-              if (typeof factory !== 'function') continue;
-              const text = Function.prototype.toString.call(factory), scoped = scopeNativeQuota(text, 'quota_probe');
-              if (!scoped.count && !scoped.legacySubmitCount) continue;
-              const bytes = Buffer.from(text), offset = contents.indexOf(bytes);
-              if (offset < 0) throw new Error('Native module source range is unavailable.');
-              entries.push({ ...location, offset: location.offset + offset, size: bytes.length, factory: true,
-                moduleId, factoryExpression: isFactoryExpression(text), features: assetFeatures(scoped),
-                count: scoped.count, submitCount: scoped.submitCount, legacySubmitCount: scoped.legacySubmitCount, supportedFormat });
-            }
-          } else entries.push({ ...location, features: assetFeatures(adapted), count: adapted.count, submitCount: adapted.submitCount,
+          // Index just the matching factories in standard shared chunks. Their
+          // original URL still determines which renderer module is loaded.
+          if (supportedFormat && (adapted.contextCount || location.size >= 32768 &&
+              /^(?:export const __rspack_esm_ids=\[[0-9eE+., -]*\];)?export const __webpack_modules__=\{/.test(source))) {
+            const ranges = [];
+            try {
+              const definitions = source.replace('export const __rspack_esm_ids=', 'const __rspack_esm_ids=')
+                .replace('export const __webpack_modules__=', 'const __webpack_modules__=');
+              const modules = runInNewContext(definitions + '\n__webpack_modules__', Object.create(null), { timeout: 1000 });
+              for (const [moduleId, factory] of Object.entries(modules)) {
+                if (typeof factory !== 'function') continue;
+                const text = Function.prototype.toString.call(factory), scoped = scopeNativeQuota(text, 'quota_probe');
+                if (!scoped.count && !scoped.legacySubmitCount) continue;
+                const bytes = Buffer.from(text), offset = contents.indexOf(bytes);
+                if (offset < 0) break;
+                ranges.push({ ...location, offset: location.offset + offset, size: bytes.length, factory: true,
+                  moduleId, factoryExpression: isFactoryExpression(text), features: assetFeatures(scoped),
+                  count: scoped.count, submitCount: scoped.submitCount, legacySubmitCount: scoped.legacySubmitCount, supportedFormat });
+              }
+              if (ranges.length && ranges.reduce((n, range) => n + range.count, 0) === adapted.count &&
+                  ranges.reduce((n, range) => n + range.legacySubmitCount, 0) === adapted.legacySubmitCount) {
+                entries.push(...ranges);
+                continue;
+              }
+            } catch { /* Keep the full chunk if its factories cannot be isolated. */ }
+          }
+          entries.push({ ...location, features: assetFeatures(adapted), count: adapted.count, submitCount: adapted.submitCount,
             legacySubmitCount: adapted.legacySubmitCount, supportedFormat });
         }
       }
@@ -550,23 +561,24 @@ async function installQuota({ child, port, models, contexts, cache, archive, ass
         })
         .catch(error => failed(error, id));
     });
-    const attached = pipe.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
-    await Promise.race([Promise.all([attached, ready]), ended]);
-    clearTimeout(deadline);
-    if (typeof globalThis.gc === 'function') setImmediate(() => globalThis.gc());
-    if (!status.ready) return;
     watcher = fs.watch(path.dirname(cache), (_type, name) => {
-      if (name && String(name) !== path.basename(cache)) return;
+      if (name && String(name) !== path.basename(cache) && String(name) !== 'models-smr.json') return;
       clearTimeout(refresh);
       refresh = setTimeout(() => {
         let ids, windows; try { ids = models(); windows = contexts(ids); } catch { return; }
         if (ids.length === latest.length && ids.every((id, index) => id === latest[index]) && JSON.stringify(windows) === JSON.stringify(latestContexts)) return;
-        latest = ids;
+        // A context-only update also invalidates the seed for future page reloads.
+        latest = ids === latest ? ids.slice() : ids;
         latestContexts = windows;
         for (const session of sessions) writeModels(session, ids).catch(error => failed(error, session));
       }, 100);
     });
     watcher.once('error', error => disconnected.abort(error));
+    const attached = pipe.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+    await Promise.race([Promise.all([attached, ready]), ended]);
+    clearTimeout(deadline);
+    if (typeof globalThis.gc === 'function') setImmediate(() => globalThis.gc());
+    if (!status.ready) return;
     await ended;
   } catch (error) {
     const failure = signal.aborted ? signal.reason : error;
@@ -608,9 +620,15 @@ export async function startQuotaCompatibleClient({ executable, archive, root, ho
     const route = JSON.parse(fs.readFileSync(path.join(root, 'data/state/route-state.json'), 'utf8'));
     routeMode = route.entryMode === 'apionly' ? 'gateway' : route.mode || 'mixed';
   } catch {}
+  let lastCatalog, lastIds;
   const models = () => {
-    try { return gatewayQuotaModels(JSON.parse(fs.readFileSync(cache, 'utf8')), routeMode); }
-    catch (cause) { throw Object.assign(new Error('Could not read the local custom model catalog.', { cause }), { code: 'native_model_catalog_unavailable' }); }
+    try {
+      const stat = fs.statSync(cache, { bigint: true });
+      if (lastCatalog && stat.ino === lastCatalog.ino && stat.mtimeNs === lastCatalog.mtimeNs && stat.size === lastCatalog.size) return lastIds;
+      lastIds = gatewayQuotaModels(JSON.parse(fs.readFileSync(cache, 'utf8')), routeMode);
+      lastCatalog = stat;
+      return lastIds;
+    } catch (cause) { throw Object.assign(new Error('Could not read the local custom model catalog.', { cause }), { code: 'native_model_catalog_unavailable' }); }
   };
   const contexts = ids => {
     try {

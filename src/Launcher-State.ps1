@@ -21,7 +21,11 @@ function Get-CodexHome {
     if ($env:CODEX_HOME) { return $env:CODEX_HOME }
     return (Join-Path $env:USERPROFILE '.codex')
 }
-function Get-LauncherTomlMask([string]$content) {
+# Reuse the most recent full mask across table reads in this short-lived process.
+$script:MaskedSource = $null
+$script:MaskedToml = $null
+function Get-LauncherTomlMask([string]$content, [switch]$RootOnly) {
+    if (-not $RootOnly -and [string]::Equals($script:MaskedSource, $content, [StringComparison]::Ordinal)) { return $script:MaskedToml }
     $mask = $content.ToCharArray()
     $quote = ''; $triple = $false; $isValue = $false; $depth = 0; $comment = $false
     for ($at = 0; $at -lt $content.Length; $at++) {
@@ -57,13 +61,19 @@ function Get-LauncherTomlMask([string]$content) {
             if ($isValue) { for ($i = $at; $i -lt $at + $count; $i++) { $mask[$i] = ' ' } }
             $at += $count - 1; continue
         }
+        if ($RootOnly -and -not $isValue -and $character -eq '[') {
+            return [string]::new($mask,0,$at)
+        }
         if ($isValue) {
             if ($character -eq '[' -or $character -eq '{') { $depth++ }
             elseif ($character -eq ']' -or $character -eq '}') { $depth-- }
             $mask[$at] = ' '
         } elseif ($character -eq '=') { $isValue = $true }
     }
-    return -join $mask
+    if ($RootOnly) { return -join $mask }
+    $script:MaskedSource = $content
+    $script:MaskedToml = -join $mask
+    return $script:MaskedToml
 }
 function Get-LauncherRootPattern([string]$key) {
     $escaped = [regex]::Escape($key)
@@ -76,7 +86,7 @@ function Get-RootHead([string]$content) {
 }
 function Get-RootLine([string]$content, [string]$key) {
     $pattern = Get-LauncherRootPattern $key
-    $match = [regex]::Match((Get-LauncherTomlMask (Get-RootHead $content)), $pattern)
+    $match = [regex]::Match((Get-LauncherTomlMask $content -RootOnly), $pattern)
     if ($match.Success) { return $content.Substring($match.Index,$match.Length) }
     return $null
 }
@@ -92,7 +102,7 @@ function Get-RootString([string]$content, [string]$key) {
     return $value.Trim([char]39, [char]34)
 }
 function Set-RootLine([string]$content, [string]$key, $line) {
-    $match = [regex]::Match((Get-LauncherTomlMask (Get-RootHead $content)), (Get-LauncherRootPattern $key))
+    $match = [regex]::Match((Get-LauncherTomlMask $content -RootOnly), (Get-LauncherRootPattern $key))
     if ($match.Success) { return $content.Substring(0,$match.Index) + [string]$line + $content.Substring($match.Index+$match.Length) }
     return [string]$line + $content
 }
@@ -103,13 +113,16 @@ function Get-TablePattern([string]$name) {
     return '(?ms)^[ \t]*\[' + [regex]::Escape($name) + '\][^\r\n]*(?:\r?\n|$).*?(?=^[ \t]*\[|\z)'
 }
 function Get-TableText([string]$content, [string]$name) {
+    if (-not $content.Contains('[' + $name + ']')) { return $null }
     $match = [regex]::Match((Get-LauncherTomlMask $content), (Get-TablePattern $name))
     if ($match.Success) { return $content.Substring($match.Index,$match.Length) }
     return $null
 }
 function Set-TableText([string]$content, [string]$name, $text) {
-    $match = [regex]::Match((Get-LauncherTomlMask $content), (Get-TablePattern $name))
-    if ($match.Success) { return $content.Substring(0,$match.Index) + [string]$text + $content.Substring($match.Index+$match.Length) }
+    if ($content.Contains('[' + $name + ']')) {
+        $match = [regex]::Match((Get-LauncherTomlMask $content), (Get-TablePattern $name))
+        if ($match.Success) { return $content.Substring(0,$match.Index) + [string]$text + $content.Substring($match.Index+$match.Length) }
+    }
     if ($null -ne $text) { return $content.TrimEnd() + [Environment]::NewLine + [Environment]::NewLine + [string]$text }
     return $content
 }
@@ -283,20 +296,25 @@ function Restore-LauncherConfig([string]$packageDir, [string]$configPath) {
     }
     if (Get-Command Repair-LegacyLauncherConfig -ErrorAction SilentlyContinue) { Repair-LegacyLauncherConfig $packageDir $configPath }
     $desktopJournal = Join-Path $packageDir 'data\state\desktop-state-compatibility.json'
-    if (Test-Path -LiteralPath $desktopJournal) {
+    $restoreDesktop = Test-Path -LiteralPath $desktopJournal
+    if (Test-Path -LiteralPath $compatibility) {
+        # Restore preferences first, then the conversation index in one process.
+        $options = @()
+        if ($restoreDesktop) { $options += '--desktop' }
+        $null = & (Join-Path $packageDir 'runtime\node.exe') (Join-Path $packageDir 'src\repair-thread-providers.mjs') 'restore' (Split-Path -Parent $configPath) $packageDir @options 2> (Join-Path $packageDir 'data\logs\provider-restore-stderr.log')
+        if ($LASTEXITCODE -ne 0) {
+            if ($restoreDesktop -and (Test-Path -LiteralPath $desktopJournal)) { throw '桌面项目配置尚未恢复，请查看 data\logs\provider-restore-stderr.log。' }
+            throw '对话的临时通道设置尚未恢复，请查看 data\logs\provider-restore-stderr.log。'
+        }
+    } elseif ($restoreDesktop) {
         & (Join-Path $packageDir 'runtime\node.exe') (Join-Path $packageDir 'src\desktop-state.mjs') 'restore' (Split-Path -Parent $configPath) $packageDir
         if ($LASTEXITCODE -ne 0) { throw '桌面项目配置尚未恢复，请查看恢复日志。' }
-    }
-    # Native routing and preferences remain usable if history recovery needs retry.
-    if (Test-Path -LiteralPath $compatibility) {
-        $restoredThreads = & (Join-Path $packageDir 'runtime\node.exe') (Join-Path $packageDir 'src\repair-thread-providers.mjs') 'restore' (Split-Path -Parent $configPath) $packageDir 2> (Join-Path $packageDir 'data\logs\provider-restore-stderr.log')
-        if ($LASTEXITCODE -ne 0) { throw '对话的临时通道设置尚未恢复，请查看 data\logs\provider-restore-stderr.log。' }
     }
     foreach ($scratch in @(($configPath + '.chatgpt-api.tmp'), ($configPath + '.chatgpt-api.bak'), (Join-Path (Split-Path -Parent $configPath) '.codex-global-state.json.chatgpt-api.tmp'))) {
         if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch }
     }
 }
-function Apply-LauncherConfig([string]$packageDir, [string]$configPath, [string]$mode, [string]$shimBase, [string]$gatewayBase, [ValidateSet('api','official','apionly')][string]$entryMode = 'api') {
+function Apply-LauncherConfig([string]$packageDir, [string]$configPath, [string]$mode, [string]$shimBase, [string]$gatewayBase, [ValidateSet('api','official','apionly')][string]$entryMode = 'api', [string[]]$modelIds = $null) {
     if ($entryMode -eq 'apionly') { $mode = 'gateway' }
     $signedIn = $mode -eq 'mixed'
     $originalExisted = Test-Path -LiteralPath $configPath
@@ -317,7 +335,8 @@ function Apply-LauncherConfig([string]$packageDir, [string]$configPath, [string]
     # by the launch helper and restored when the native client exits.
     $provider = 'chatgpt_api_launcher'
     $content = Set-LauncherMixedProvider $content $shimBase $packageDir $signedIn $provider ($entryMode -eq 'official')
-    if ($entryMode -eq 'official') {
+    if ($null -ne $modelIds) { $ids = $modelIds }
+    elseif ($entryMode -eq 'official') {
         $catalog = (Read-LauncherText (Get-LauncherDataPath $packageDir 'catalog-state.json')) | ConvertFrom-Json
         $ids = @($catalog.official | ForEach-Object { [string]$_.slug })
     } else {
