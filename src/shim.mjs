@@ -100,7 +100,8 @@ function currentClientVersion() {
   const configured = readJson(path.join(dataDir, 'state', 'route-state.json'), runtime).clientVersion;
   if (configured === configuredVersionAtObservation && validClientVersion(observedClientVersion)) return observedClientVersion;
   if (validClientVersion(configured)) return configured;
-  return configured === '' && validClientVersion(nativeCatalogVersion) ? nativeCatalogVersion : null;
+  // Only the official channel needs a version. API-only entries report none.
+  return mode === 'mixed' && configured === '' && validClientVersion(nativeCatalogVersion) ? nativeCatalogVersion : null;
 }
 function loadCatalog() {
   const saved = readJson(cachePath, {});

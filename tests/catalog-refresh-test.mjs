@@ -260,6 +260,12 @@ try {
   assert(menu().every(model => model.base_instructions === template.base_instructions));
   checks.push('Fresh API-only catalogs retain the complete bundled native template without official login or extra instructions');
   checks.push('API-only GPT Fast works without official credentials or official model requests; other models still require upstream speed metadata');
+  fs.writeFileSync(path.join(home, 'models_cache.json'), JSON.stringify({ client_version: '0.177.0', fetched_at: '2026-12-01T00:00:00Z', models: [old] }));
+  fs.writeFileSync(routeFile, JSON.stringify({ mode: 'gateway', entryMode: 'apionly', officialProxy: '', clientVersion: '' }));
+  assert.equal((await prepare('--cached')).clientVersion, null);
+  fs.writeFileSync(routeFile, JSON.stringify({ mode: 'mixed', officialProxy: '', clientVersion: '' }));
+  assert.equal((await prepare('--cached')).clientVersion, '0.177.0');
+  checks.push('API-only entries report no native client version; the official channel falls back to the native catalog version');
   const report = { passed: true, checks };
   fs.writeFileSync(path.join(root, 'data/diagnostics/catalog-refresh-result.json'), JSON.stringify(report, null, 2));
   console.log(JSON.stringify(report, null, 2));
