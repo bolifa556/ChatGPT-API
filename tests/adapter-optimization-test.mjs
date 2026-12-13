@@ -32,6 +32,12 @@ const peer=http.createServer(async(req,res)=>{
     if(body.testWrongContentType){res.writeHead(200,{'content-type':'application/json'});res.write('{');return;}
     if(body.testFailure){res.writeHead(429,{'content-type':'application/json','x-request-id':'original-id'});res.end(JSON.stringify({error:upstreamError}));return;}
     if(body.testWaitForever)return;
+    if(body.tools?.[0]?.function?.description==='malformed fixture'){
+      const tool={index:0,id:'call_bad',type:'function',function:{name:body.tools[0].function.name,arguments:'{"query":"wrong field"}'}};
+      res.writeHead(200,{'content-type':'text/event-stream'});
+      res.end('data: '+JSON.stringify({id:'chat_fixture',model:body.model,choices:[{index:0,delta:{tool_calls:[tool]},finish_reason:'tool_calls'}]})+'\n\ndata: [DONE]\n\n');
+      return;
+    }
     const respond=()=>{
       if(res.destroyed)return;
       if(req.url.includes('/images/')){res.setHeader('content-type','application/json');res.end(JSON.stringify({created:1,data:[{b64_json:'aW5lcnQ='}]}));return;}
@@ -91,6 +97,11 @@ try{
     assert((await fetch(base+'/healthz')).ok);
   }
   checks.push('Invalid upstream content types release unread response bodies without unhandled abort errors');
+  const malformed=await post({model:models[2],input:[],stream:true,tools:[{type:'custom',name:'exec',description:'malformed fixture'}]});
+  const events=(await malformed.text()).split('\n').filter(line=>line.startsWith('data:')).map(line=>JSON.parse(line.slice(5)));
+  assert.equal(events.at(-1).type,'response.failed');
+  assert.equal(events.at(-1).response.error.code,'invalid_upstream_tool_arguments');
+  assert(!events.some(event=>event.type==='response.output_item.done' && event.item.type==='custom_tool_call'));
   const bad=await post('{');assert.equal(bad.status,400);assert.deepEqual((await bad.json()).error,{type:'invalid_request_error',code:'invalid_json_request',message:'The request body must contain valid JSON.'});
   const unknown=await post({model:'missing',input:[]});assert.equal(unknown.status,400);assert.equal((await unknown.json()).error.code,'unknown_model');
   const socket=await ws();assert.equal((await wsTurn(socket,'{')).error.code,'invalid_json_request');

@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { MAX_EVENT_BYTES } from './non-gpt-compat.mjs';
+import { alias, MAX_EVENT_BYTES } from './non-gpt-compat.mjs';
 import { nativeUsage } from './history-compat.mjs';
 import { applyChatSearch, searchParameters, searchResultFields, searchSources, searchCitationAnnotations } from './search-compat.mjs';
 
 const copy = value => structuredClone(value);
+const delegationTools = new Set(['create_thread', 'send_message_to_thread'].map(name => alias(name, 'codex_app')));
 const id = value => createHash('sha256').update(value).digest('hex').slice(0, 32);
 function unsupported(message) { return Object.assign(new Error(message), { status: 400, code: 'unsupported_chat_format' }); }
 
@@ -101,6 +102,10 @@ export function chatRequest(payload, metadata, gateway) {
       const output = content(item.output);
       if (callId) {
         messages.push({ role: 'tool', tool_call_id: callId, content: output }); calls.delete(callId);
+      } else if (delegationTools.has(item.name) && typeof output === 'string' && output.trimStart().startsWith('<codex_delegation>')) {
+        // A new desktop side thread receives its task without a preceding
+        // assistant call. It is input, not a legacy Chat function result.
+        messages.push({ role: 'user', content: output });
       } else if (item.name) {
         // Chat's named function-result form needs no invented assistant call or
         // call ID. Use an existing unambiguous call ID whenever one is present.
@@ -290,16 +295,36 @@ export class ChatEvents {
       events.push(...this.text('refusal', delta.refusal));
       if (delta.tool_calls?.length) events.push(...this.closeText('reasoning'));
       for (const part of delta.tool_calls || []) {
-        const index = part.index ?? 0;
-        if (!this.calls.has(index)) this.calls.set(index, { id: '', name: '', arguments: '' });
+        // Some compatible endpoints omit the index on complete parallel calls.
+        // Prefer the established call ID over position when chunks interleave.
+        const known = part.id ? this.callIndexes?.get(part.id) : undefined;
+        let index = part.index ?? known;
+        if (index == null) {
+          if (!part.id && this.calls.size > 1) throw Object.assign(new Error('Ambiguous Chat tool argument fragment.'), { status: 502, code: 'invalid_upstream_tool_call' });
+          const first = this.calls.keys().next().value;
+          const newCall = first === undefined || (part.id && this.calls.get(first).id);
+          index = newCall ? (this.nextCallIndex ?? 0) : first;
+        }
+        if (!Number.isSafeInteger(index) || index < 0) throw Object.assign(new Error('Invalid Chat tool call index.'), { status: 502, code: 'invalid_upstream_tool_call' });
+        this.nextCallIndex = Math.max(this.nextCallIndex ?? 0, index + 1);
+        if (!this.calls.has(index)) this.calls.set(index, { id: '', name: '', arguments: '', bytes: 0 });
         const call = this.calls.get(index);
         if (part.id) {
           if (call.id && call.id !== part.id) throw Object.assign(new Error('Chat tool call id changed within one stream.'), { status: 502, code: 'invalid_upstream_tool_call' });
+          if (known !== undefined && known !== index)
+            throw Object.assign(new Error('Chat tool call ID reused across indexes.'), { status: 502, code: 'invalid_upstream_tool_call' });
+          (this.callIndexes ??= new Map()).set(part.id, index);
           call.id = part.id;
         }
-        if (part.function?.name) call.name += part.function.name;
-        if (part.function?.arguments) call.arguments += part.function.arguments;
-        if (Buffer.byteLength(call.arguments) > MAX_EVENT_BYTES) throw new Error('Tool input exceeds limit');
+        const fn = part.function;
+        if (fn?.name && fn.name !== call.name) call.name += fn.name;
+        if (fn?.namespace || part.namespace) call.namespace = fn?.namespace || part.namespace;
+        if (fn?.arguments != null) {
+          const fragment = typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments);
+          call.arguments += fragment;
+          call.bytes += Buffer.byteLength(fragment);
+        }
+        if (call.bytes > MAX_EVENT_BYTES) throw new Error('Tool input exceeds limit');
       }
       if (choice.finish_reason) this.finishReason = choice.finish_reason;
     }
@@ -322,11 +347,11 @@ export class ChatEvents {
         throw Object.assign(new Error('Chat tool call is missing its id or name.'), { status: 502, code: 'invalid_upstream_tool_call' });
       }
       const index = this.items.length;
-      const item = { type: 'function_call', id: 'fc_' + id(this.response.id + '/' + index), call_id: call.id, name: call.name, arguments: call.arguments, status: complete ? 'completed' : 'incomplete' };
+      const item = { type: 'function_call', id: 'fc_' + id(this.response.id + '/' + index), call_id: call.id, name: call.name, ...(call.namespace && { namespace: call.namespace }), arguments: call.arguments, status: complete ? 'completed' : 'incomplete' };
       this.items.push(item);
       if (complete) events.push({ type: 'response.output_item.added', output_index: index, item: { ...item, arguments: '', status: 'in_progress' } },
         { type: 'response.function_call_arguments.delta', output_index: index, item_id: item.id, delta: call.arguments },
-        { type: 'response.function_call_arguments.done', output_index: index, item_id: item.id, name: call.name, arguments: call.arguments },
+        { type: 'response.function_call_arguments.done', output_index: index, item_id: item.id, name: call.name, ...(call.namespace && { namespace: call.namespace }), arguments: call.arguments },
         { type: 'response.output_item.done', output_index: index, item: copy(item) });
     }
     return events;

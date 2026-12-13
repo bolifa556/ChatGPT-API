@@ -81,12 +81,20 @@ function events(body, url, send) {
     if(phase.mcp)source+='const fixtureTool=ALL_TOOLS.find(t=>t.name.includes("fixture_echo"));if(!fixtureTool)throw Error("Local MCP tool missing");text(await tools[fixtureTool.name]('+JSON.stringify({value:phase.marker,n:19,enabled:false})+'));';
     const tool=names.find(isExec)||{name:'exec',type:'custom',namespace:'functions'};
     const custom=tool.type==='custom';
-    item={type:custom?'custom_tool_call':'function_call',id:(custom?'ctc_':'fc_')+serial,call_id:'call_'+serial,name:tool.name,status:'completed',
+    // Alternate the raw and qualified names returned by third-party gateways.
+    const returnedName = !custom && phase.write && tool.name.startsWith('cx_') ? (count === 1 ? 'exec' : 'functions.exec') : tool.name;
+    item={type:custom?'custom_tool_call':'function_call',id:(custom?'ctc_':'fc_')+serial,call_id:'call_'+serial,name:returnedName,status:'completed',
       ...(tool.namespace?{namespace:tool.namespace}:{}),...(custom?{input:source}:{arguments:JSON.stringify({input:source})})};
     if(phase.question&&count===2){
-      const question=names.find(t=>t.name.includes('request_user_input'));assert(question,'Native plan question tool missing');
-      item={type:'function_call',id:'fc_'+serial,call_id:'call_'+serial,name:question.name,status:'completed',...(question.namespace?{namespace:question.namespace}:{}),
-        arguments:JSON.stringify({questions:[{id:'fixture_choice',header:'Fixture',question:'Choose the isolated test value.',options:[{label:'NATIVE_ANSWER',description:'Use the fixture answer.'},{label:'unused',description:'An unused fixture answer.'}]}]})};
+      const question=names.find(t=>t.name.includes('request_user_input'));
+      const args={questions:[{id:'fixture_choice',header:'Fixture',question:'Choose the isolated test value.',options:[{label:'NATIVE_ANSWER',description:'Use the fixture answer.'},{label:'unused',description:'An unused fixture answer.'}]}]};
+      if(question){
+        item={type:'function_call',id:'fc_'+serial,call_id:'call_'+serial,name:question.name,status:'completed',...(question.namespace?{namespace:question.namespace}:{}),arguments:JSON.stringify(args)};
+      }else{
+        // Recent code-mode clients expose the question tool inside exec.
+        const input='text(await tools.message_user__request_user_input('+JSON.stringify(args)+'));';
+        if(custom)item.input=input;else item.arguments=JSON.stringify({input});
+      }
     }
   }else{
     const toolOutputs=JSON.stringify(input.filter(i=>i.role==='tool'||i.type?.endsWith('_output')));

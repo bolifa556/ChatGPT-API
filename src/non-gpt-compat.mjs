@@ -26,6 +26,7 @@ export class NonGptAdapter {
     this.preserveReasoning = preserveReasoning;
     this.reasoningPrefix = reasoningModel ? 'rs_gateway_' + hash(reasoningModel).slice(0, 12) + '_' : 'rs_gateway_';
     this.mapping = new Map();
+    this.names = new Map();
     this.ids = new Map();
     this.stats = { customTools: 0, namespaceTools: 0, carriersRemoved: 0, configurationsApplied: 0, reasoningSkipped: 0, reasoningConverted: 0, reasoningPreserved: 0, callsRestored: 0, argumentErrors: 0, idsCorrected: 0 };
   }
@@ -36,16 +37,32 @@ export class NonGptAdapter {
     const existing = this.mapping.get(key);
     if (existing && (existing.name !== name || existing.namespace !== namespace || existing.custom !== custom)) throw new Error('Ambiguous tool definition');
     this.mapping.set(key, meta);
+    // Some gateways return the original name instead of the wire alias.
+    // A short name shared by multiple namespaces must never pick one by order.
+    for (const label of namespace ? [name, namespace + '.' + name] : [name]) {
+      const previous = this.names.get(label);
+      this.names.set(label, previous === undefined || previous === key ? key : null);
+    }
     return key;
   }
+  resolve(name, namespace) {
+    if (typeof name !== 'string' || !name) return;
+    const exact = this.mapping.get(name);
+    if (exact && (!namespace || exact.namespace === namespace)) return name;
+    const label = namespace && !name.startsWith(namespace + '.') ? namespace + '.' + name : name;
+    if (this.names.has(label)) return this.names.get(label) ?? undefined;
+    // Codex displays root tools under functions, even when no namespace is sent.
+    if (label.startsWith('functions.')) {
+      const root = label.slice('functions.'.length);
+      const key = this.mapping.has(root) ? root : this.names.get(root);
+      if (key && !this.mapping.get(key).namespace) return key;
+    }
+  }
   historyName(name, namespace, custom) {
-    const known = this.mapping.get(name);
-    if (!namespace && known && (custom === undefined || known.custom === custom)) return name;
-    const matches = [...this.mapping].filter(([, m]) => (custom === undefined || m.custom === custom) &&
-      (!namespace || namespace === m.namespace) && (m.name === name || name === [m.namespace, m.name].filter(Boolean).join('.')));
-    if (matches.length === 1) return matches[0][0];
-    if (!namespace && custom !== true) return name;
-    return this.register(name, namespace, custom ?? false);
+    const key = this.resolve(name, namespace);
+    if (key && (custom === undefined || this.mapping.get(key).custom === custom)) return key;
+    // Historical definitions are not permission to restore tools in this turn.
+    return namespace || custom ? alias(name, namespace) : name;
   }
   tools(values, namespace) {
     return values.flatMap(original => {
@@ -55,12 +72,13 @@ export class NonGptAdapter {
         this.stats.customTools++;
         let description = t.description || '';
         if (t.format?.type === 'grammar' && t.format.definition) description += (description ? '\n' : '') + t.format.definition;
-        return [{ type: 'function', name: this.register(t.name, namespace, true), description,
+        return [{ type: 'function', name: this.register(t.name, namespace || t.namespace, true), description,
           parameters: { type: 'object', properties: { input: { type: 'string' } }, required: ['input'], additionalProperties: false } }];
       }
       if (t.type === 'function') {
-        if (namespace) this.stats.namespaceTools++;
-        t.name = this.register(t.name, namespace, false);
+        if (namespace || t.namespace) this.stats.namespaceTools++;
+        t.name = this.register(t.name, namespace || t.namespace, false);
+        delete t.namespace;
       }
       return [t];
     });
@@ -93,10 +111,20 @@ export class NonGptAdapter {
         if (item?.type === 'agent_message') {
           const body = item.content ?? item.text ?? item.message?.content ?? item.message ?? item.body;
           const parts = Array.isArray(body) ? body : [body];
-          const content = parts.map(part => typeof part === 'string' ? { type: 'output_text', text: part }
-            : ['text', 'input_text'].includes(part?.type) ? { ...part, type: 'output_text' } : part);
-          if (content.length && content.every(part => part?.type === 'output_text' && typeof part.text === 'string'))
-            return [{ type: 'message', role: 'assistant', content, ...(item.id && { id: item.id }), ...(item.phase && { phase: item.phase }) }];
+          // Codex delivers inter-agent mail as input to the receiving agent.
+          // NEW_TASK can put the literal task in a separate encrypted_content
+          // part. Only unwrap that slot in addressed agent mail, never reasoning.
+          const mail = typeof item.author === 'string' && item.author.startsWith('/') &&
+            typeof item.recipient === 'string' && item.recipient.startsWith('/');
+          const type = mail ? 'input_text' : 'output_text';
+          const content = parts.map(part => {
+            if (typeof part === 'string') return { type, text: part };
+            if (mail && part?.type === 'encrypted_content') return { type, text: part.encrypted_content };
+            return ['text', 'input_text', 'output_text'].includes(part?.type) ? { ...part, type } : part;
+          });
+          if (content.length && content.every(part => part?.type === type && typeof part.text === 'string'))
+            return [{ type: 'message', role: mail ? 'user' : 'assistant', content,
+              ...(!mail && item.id && { id: item.id }), ...(!mail && item.phase && { phase: item.phase }) }];
         }
         if (item?.type === 'compaction') {
           // Only the GPT path can reuse the opaque bytes. Keep a public
@@ -145,9 +173,18 @@ export class NonGptAdapter {
       data.reasoning = { ...data.reasoning };
       delete data.reasoning.context;
     }
-    const references = new Set((Array.isArray(data.input) ? data.input : []).filter(item => item?.type === 'item_reference').map(item => item.id));
-    for (const item of Array.isArray(data.input) ? data.input : []) {
+    const history = Array.isArray(data.input) ? data.input : [];
+    const references = new Set(), outputs = new Set();
+    for (const item of history) {
+      if (item?.type === 'item_reference') references.add(item.id);
+      if (item?.type === 'function_call_output' || item?.type === 'custom_tool_call_output') outputs.add(item.call_id);
+    }
+    let orphaned;
+    const lastUser = history.findLast(item => item?.role === 'user');
+    let earlierTurn = Boolean(lastUser);
+    for (const item of history) {
       if (!item || typeof item !== 'object') continue;
+      if (item === lastUser) earlierTurn = false;
       const originalId = item.id;
       delete item.internal_chat_message_metadata_passthrough;
       if (item.type === 'custom_tool_call') {
@@ -160,7 +197,22 @@ export class NonGptAdapter {
       } else if (item.type === 'custom_tool_call_output') {
         item.type = 'function_call_output'; delete item.id;
       } else if (item.type === 'function_call') {
-        const name = this.historyName(item.name, item.namespace, false);
+        const key = this.resolve(item.name, item.namespace);
+        let name = this.historyName(item.name, item.namespace, false);
+        // Older clients recorded some returned custom wrappers as ordinary
+        // functions. Never replay an unanswered wrapper as a pending tool.
+        if (key && this.mapping.get(key).custom) {
+          let input;
+          try { input = JSON.parse(item.arguments)?.input; } catch {}
+          if (typeof input === 'string') {
+            if (earlierTurn && item.name !== key && item.call_id && item.status === 'completed' && !outputs.has(item.call_id) &&
+                !outputs.has(undefined) && !references.has(item.id)) {
+              (orphaned ??= new Set()).add(item);
+              continue;
+            }
+            name = key;
+          }
+        }
         if (item.namespace || name !== item.name) { item.name = name; delete item.namespace; delete item.id; }
       } else if (item.type === 'message' && item.id) item.id = safeId(item.id, 'message');
       if (originalId && !item.id && references.has(originalId) && ['function_call', 'function_call_output'].includes(item.type))
@@ -170,6 +222,7 @@ export class NonGptAdapter {
         item.name = this.historyName(item.name, item.namespace); delete item.namespace;
       }
     }
+    if (orphaned) data.input = history.filter(item => !orphaned.has(item));
     if (renames.size) data.input = data.input.map(item => item?.type === 'item_reference' && renames.has(item.id) ? { ...item, id: renames.get(item.id) } : item);
     if (data.tool_choice) data.tool_choice = this.choice(data.tool_choice);
     return data;
@@ -191,12 +244,15 @@ export class NonGptAdapter {
     // Some Responses gateways attach an empty reasoning-only placeholder to
     // message items. It is not a message field and contains no conversation data.
     else if (Array.isArray(item.summary) && !item.summary.length) delete item.summary;
-    const meta = this.mapping.get(item.name);
+    if (item.type === 'function_call' && item.arguments && typeof item.arguments === 'object')
+      item.arguments = JSON.stringify(item.arguments);
+    const meta = item.type === 'function_call' && this.mapping.get(this.resolve(item.name, item.namespace));
     // An unfinished wrapper retains its raw function-call form. Its arguments
     // cannot yet be decoded into a complete native custom-tool input.
-    if (meta && item.type === 'function_call' && !(meta.custom && (unfinished || ['incomplete', 'failed', 'cancelled'].includes(item.status)))) {
+    if (meta && !(meta.custom && (unfinished || ['incomplete', 'failed', 'cancelled'].includes(item.status)))) {
       item.name = meta.name;
       if (meta.namespace) item.namespace = meta.namespace;
+      else delete item.namespace;
       if (meta.custom) { item.type = 'custom_tool_call'; item.input = partial && !item.arguments ? '' : this.raw(item.arguments); delete item.arguments; }
     }
     const id = safeId(item.id, item.type, item.type === 'reasoning' ? this.reasoningPrefix : prefixes[item.type]);
@@ -233,9 +289,17 @@ export class NonGptEvents {
     const call = this.calls.get(index);
     for (const [key, value] of Object.entries(item)) {
       if (['id','name','call_id'].includes(key) && !value) continue;
-      if (key !== 'arguments') call.item[key] = value;
+      if (key !== 'arguments' && value !== undefined) call.item[key] = value;
     }
-    if (typeof item.arguments === 'string' && (item.arguments || !call.arguments)) call.arguments = item.arguments;
+    if (item.name || item.namespace) {
+      const key = this.adapter.resolve(call.item.name, call.item.namespace);
+      if (key) { call.item.name = key; delete call.item.namespace; }
+    }
+    if (item.arguments) {
+      call.arguments = typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments);
+      call.bytes = Buffer.byteLength(call.arguments);
+      if (call.bytes > MAX_EVENT_BYTES) throw new Error('Tool input exceeds limit');
+    }
     return call;
   }
   start(index, call) {
@@ -282,7 +346,8 @@ export class NonGptEvents {
     } else if (kind === 'response.function_call_arguments.delta') {
       const call = this.call(idx, { id: event.item_id });
       call.arguments += event.delta || '';
-      if (Buffer.byteLength(call.arguments) > MAX_EVENT_BYTES) throw new Error('Tool input exceeds limit');
+      call.bytes = (call.bytes || 0) + Buffer.byteLength(event.delta || '');
+      if (call.bytes > MAX_EVENT_BYTES) throw new Error('Tool input exceeds limit');
       if (!call.item.name || this.adapter.mapping.get(call.item.name)?.custom) return [];
       const added = this.start(idx, call);
       if (!call.added) return [];
@@ -290,7 +355,7 @@ export class NonGptEvents {
       call.streamed = true;
       return [...added, { ...event, delta }];
     } else if (kind === 'response.function_call_arguments.done') {
-      const call = this.call(idx, { id: event.item_id, name: event.name, arguments: event.arguments });
+      const call = this.call(idx, { id: event.item_id, name: event.name, call_id: event.call_id, namespace: event.namespace, arguments: event.arguments });
       return [...this.start(idx, call), ...(this.adapter.mapping.get(call.item.name)?.custom ? [] : this.argumentsDone(idx, call))];
     } else if (kind === 'response.output_item.done') {
       if (event.item?.type === 'function_call' || this.calls.has(idx)) return this.finishItem(idx, event.item).events;

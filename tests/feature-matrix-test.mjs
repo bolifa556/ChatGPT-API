@@ -78,6 +78,20 @@ for (const model of ['词元计划/deepseek-flash', 'Qoder/qwen4-max']) {
   assert.equal(original.input[0].type, 'agent_message');
   assert.equal(wire.input[0].type, 'message');
   assert.deepEqual(chatRequest(wire).messages[0], { role: 'assistant', content: [{ type: 'text', text: 'Original answer' }] });
+  const mail = { model, input: [
+    { type: 'agent_message', author: '/root', recipient: '/root/check', content: [
+      { type: 'input_text', text: 'Message Type: NEW_TASK\nPayload:\n' },
+      { type: 'encrypted_content', encrypted_content: '计算 345 × 67' }] },
+    { type: 'agent_message', author: '/root/check', recipient: '/root', content: [
+      { type: 'input_text', text: 'Message Type: FINAL_ANSWER\nPayload:\n23115' }] }
+  ] };
+  const snapshot = structuredClone(mail);
+  const translated = new NonGptAdapter(mail).request({ releaseOriginal: true });
+  assert.deepEqual(mail, snapshot);
+  assert.deepEqual(chatRequest(translated).messages, [
+    { role: 'user', content: [{ type: 'text', text: 'Message Type: NEW_TASK\nPayload:\n' }, { type: 'text', text: '计算 345 × 67' }] },
+    { role: 'user', content: [{ type: 'text', text: 'Message Type: FINAL_ANSWER\nPayload:\n23115' }] }
+  ]);
 }
 const nativeTypes = ['agent_message','local_shell_call','tool_search_call','tool_search_output','web_search_call','image_generation_call','compaction','configuration_update','compaction_trigger','context_compaction'];
 {

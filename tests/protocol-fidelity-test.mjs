@@ -22,6 +22,14 @@ const chat = chatRequest(converted), alias = converted.tools[0].name;
 assert.deepEqual(chat.messages, [{ role: 'system', content: source.instructions }, { role: 'function', name: alias, content: 'Original named result' }]);
 assert.equal(chat.service_tier, 'priority'); assert.equal(JSON.stringify(source), snapshot);
 assert.deepEqual(normalizeGptHistory(source).payload.input, source.input);
+const task = '<codex_delegation>\n<input>Check the test window</input>\n</codex_delegation>';
+const delegated = { model: '词元计划/deepseek-flash-2', input: [
+  { type: 'function_call_output', namespace: 'codex_app', name: 'create_thread', output: task }
+] };
+assert.deepEqual(chatRequest(new NonGptAdapter(delegated).request()).messages, [{ role: 'user', content: task }]);
+assert.equal(chatRequest({ input: [{ type: 'function_call_output', name: 'lookup', output: task }] }).messages[0].role, 'function');
+assert.deepEqual(chatRequest({ input: [{ ...delegated.input[0], call_id: 'real' }] }).messages,
+  [{ role: 'tool', tool_call_id: 'real', content: task }]);
 const bound = chatRequest({ input: [{ type: 'function_call', name: 'lookup', call_id: 'original-call', arguments: '{}' }, { type: 'function_call_output', name: 'lookup', output: 'Result' }] });
 assert.equal(bound.messages.at(-1).tool_call_id, 'original-call');
 assert.equal(bound.messages.filter(message => message.role === 'assistant').length, 1);

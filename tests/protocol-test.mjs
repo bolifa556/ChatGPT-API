@@ -12,6 +12,68 @@ const tools = [{ type: 'namespace', name: 'functions', description: 'Tools', too
 const model = '词元计划/glm-5.3-flash';
 const adapter = new NonGptAdapter({ model, tools }, { preserveReasoning: true });
 const wire = adapter.request(), name = wire.tools[0].name;
+// A compatible gateway may echo the Codex name instead of the alias it received.
+for (const namespace of [undefined, 'functions']) {
+  const exec = { type: 'custom', name: 'exec', format: { type: 'text' } };
+  const tools = namespace ? [{ type: 'namespace', name: namespace, tools: [exec] }] : [exec];
+  const native = new NonGptAdapter({ tools });
+  const encoded = native.request().tools[0].name;
+  for (const returned of [encoded, 'exec', 'functions.exec']) {
+    const item = { type: 'function_call', id: 'fc_1', call_id: 'call_1', name: returned, arguments: JSON.stringify({ input: raw }), status: 'completed' };
+    const expected = { type: 'custom_tool_call', id: 'ctc_1', call_id: 'call_1', name: 'exec', input: raw, status: 'completed', ...(namespace && { namespace }) };
+    assert.deepEqual(native.response({ output: [item] }).output[0], expected);
+    assert.deepEqual(native.item({ ...item, arguments: { input: raw } }), expected);
+    const stream = new NonGptEvents(native);
+    const converted = [
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', arguments: '' } },
+      { type: 'response.function_call_arguments.delta', output_index: 0, item_id: item.id, delta: item.arguments },
+      { type: 'response.output_item.done', output_index: 0, item },
+      { type: 'response.completed', response: { output: [item] } }
+    ].flatMap(event => stream.convert(event));
+    assert.deepEqual(converted.filter(e => e.type === 'response.output_item.done').map(e => e.item), [expected]);
+    assert.deepEqual(converted.at(-1).response.output, [expected]);
+    assert(!converted.some(e => e.type.startsWith('response.function_call_arguments')));
+    assert.throws(() => native.item({ ...item, arguments: '{"input":123}' }), /input field/);
+    assert.equal(native.item({ ...item, status: 'incomplete' }).type, 'function_call');
+  }
+  const stale = { type: 'function_call', status: 'completed', name: 'exec', call_id: 'old', arguments: JSON.stringify({ input: raw }) };
+  const input = [stale, { ...stale, call_id: 'paired' }, { type: 'function_call_output', call_id: 'paired', output: 'ok' }, { role: 'user', content: 'continue' }];
+  const repaired = new NonGptAdapter({ tools, input }).request({ releaseOriginal: true });
+  assert.equal(input[0].name, 'exec');
+  assert.deepEqual(repaired.input.map(i => i.call_id), ['paired', 'paired', undefined]);
+  assert.equal(repaired.input[0].name, encoded);
+  const pending = new NonGptAdapter({ tools, input: [{role:'user', content:'new'}, stale] }).request();
+  assert.equal(pending.input.at(-1).call_id, 'old');
+}
+{
+  const flat = new NonGptAdapter({ tools: ['one','two'].map(namespace => ({ type: 'function', name: 'lookup', namespace })) });
+  assert.equal(flat.request().tools.length, 2);
+  assert.equal(flat.item({ type: 'function_call', name: 'one.lookup', arguments: '{}' }).namespace, 'one');
+  const shared = ['one','two'].map(name => ({ type: 'namespace', name, tools: [{ type: 'custom', name: 'exec' }] }));
+  const native = new NonGptAdapter({ tools: shared, input: [{ type: 'custom_tool_call', name: 'removed', input: raw }] });
+  const history = native.request();
+  const item = { type: 'function_call', name: 'exec', call_id: 'call_1', arguments: JSON.stringify({ input: raw }) };
+  assert.equal(native.item(item).type, 'function_call');
+  assert.equal(native.item({ ...item, namespace: 'two' }).namespace, 'two');
+  assert.equal(native.item({ ...item, name: 'one.exec' }).namespace, 'one');
+  assert.equal(native.item({ ...item, name: history.input[0].name }).type, 'function_call');
+  assert.equal(native.item({ ...item, name: 'unknown.exec' }).type, 'function_call');
+}
+{
+  const chat = new ChatEvents(model), native = new NonGptEvents(adapter);
+  const chunk = (tool_calls, finish_reason) => ({ id: 'parallel', choices: [{ delta: { tool_calls }, finish_reason }] });
+  const events = [
+    ...chat.convert(chunk([{ id: 'A', function: { name: 'exec', arguments: '{"input":' } }, { id: 'B', function: { name: 'lookup', namespace: 'functions', arguments: { n: 2 } } }])),
+    ...chat.convert(chunk([{ id: 'A', function: { name: 'exec', arguments: JSON.stringify(raw) + '}' } }], 'tool_calls')),
+    ...chat.finish()
+  ].flatMap(e => native.convert(e));
+  const done = events.filter(e => e.type === 'response.output_item.done').map(e => e.item);
+  assert.deepEqual(done.map(i => [i.call_id, i.type, i.namespace, i.name, i.input ?? i.arguments]),
+    [['A','custom_tool_call','functions','exec',raw], ['B','function_call','functions','lookup','{"n":2}']]);
+  assert.deepEqual(done, events.at(-1).response.output);
+}
+checks.push('Original, qualified and encoded tool names match native output, including parallel Chat fragments, stale wrappers and namespace collisions');
+
 const thought = adapter.item({ type: 'reasoning', id: 'rs_source', summary: [{ type: 'summary_text', text: '  Existing reasoning.\nExisting reasoning.  ' }] });
 const contentThought = adapter.item({ type: 'reasoning', id: 'rs_content', content: [{ type: 'reasoning_text', text: 'Original thought' }] });
 assert.deepEqual(contentThought.summary, []);

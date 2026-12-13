@@ -726,7 +726,14 @@ async function handleHttp(req, res) {
             drainResponseTail(upstreamBody); upstreamBody = null;
           }
         } catch (e) {
-          if (!res.destroyed) await writeChunk(res, encodeSse(protocolError(e)));
+          if (!res.destroyed) {
+            const failure = protocolError(e);
+            // Codex treats a bare SSE error without a terminal response as a
+            // dropped connection. Send the specific tool conversion failure.
+            await writeChunk(res, encodeSse((e.code === 'invalid_upstream_tool_arguments' || e.code === 'invalid_upstream_tool_call')
+              ? { type: 'response.failed', response: { status: 'failed', error: failure.error } }
+              : failure));
+          }
           log('stream conversion ' + JSON.stringify({ requestId, route: which, failure: errorDetails(e) }));
         }
       } else {

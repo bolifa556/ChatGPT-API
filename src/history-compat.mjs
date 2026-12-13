@@ -13,7 +13,7 @@ export function mergeTools(values) {
   const merged = new Map();
   for (const tool of values) {
     if (!tool || typeof tool !== 'object') throw new Error('Tool definition must be an object');
-    const key = JSON.stringify([tool.type, tool.name, tool.server_label]), value = structuredClone(tool);
+    const key = JSON.stringify([tool.type, tool.namespace, tool.name, tool.server_label]), value = structuredClone(tool);
     if (merged.has(key) && tool.type === 'namespace') value.tools = mergeTools([...(merged.get(key).tools || []), ...(tool.tools || [])]);
     merged.set(key, value);
   }
