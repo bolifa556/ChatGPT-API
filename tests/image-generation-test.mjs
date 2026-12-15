@@ -3,6 +3,8 @@ import path from 'node:path';
 import http from 'node:http';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { imageCandidates, imageModelUnavailable } from '../src/image-compat.mjs';
 import { readSettings, saveSettings } from '../src/settings.mjs';
@@ -70,7 +72,7 @@ async function start(mode, options = {}) {
     'OFFICIAL_BASE=http://127.0.0.1:' + officialPort + '/backend-api/codex',
     ...Object.entries(options.settings || {}).map(([key,value]) => key + '=' + value),
   ].join('\n'));
-  if (options.imageRouting) saveSettings(dir, { ...readSettings(dir), imageRouting: options.imageRouting });
+  if (options.imageRouting) saveSettings(dir, { ...readSettings(dir), imageRouting: options.imageRouting, customImageTool: options.tool });
   fs.writeFileSync(path.join(dir, 'data/state/route-state.json'), JSON.stringify({ mode, entryMode: options.entryMode || 'api', nativeAccount: options.nativeAccount === true, officialProxy: '', gatewayTransport: 'direct', clientVersion: '0.159.0' }));
   const child = spawn(process.execPath, [path.join(root, 'src/shim.mjs')], { env: { ...process.env, CHATGPT_API_ROOT: dir, CODEX_HOME: path.join(dir, 'home') }, windowsHide: true, stdio: ['ignore','ignore','pipe'] }); children.push(child);
   let stderr = ''; child.stderr.on('data', chunk => stderr += chunk);
@@ -91,6 +93,22 @@ async function send(...args) {
   return { status: response.status,headers: response.headers,raw: await response.text() };
 }
 const count = which => records.filter(r => r.which === which && r.body).length;
+function startImageTool(router) {
+  const directory = path.join(router.dir, 'home', 'generated_images', 'chatgpt-api');
+  const child = spawn(process.execPath, [path.join(root, 'src/image-tool.mjs'), new URL(router.base).port, directory],
+    { windowsHide: true, stdio: ['pipe', 'pipe', 'inherit'] });
+  children.push(child);
+  const lines = readline.createInterface({ input: child.stdout });
+  let id = 0;
+  async function rpc(method, params) {
+    const next = once(lines, 'line', { signal: AbortSignal.timeout(10000) });
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: ++id, method, params }) + '\n');
+    const reply = JSON.parse((await next)[0]);
+    assert.equal(reply.id, id); assert(!reply.error);
+    return reply.result;
+  }
+  return { rpc, directory, call: args => rpc('tools/call', { name: 'generate_image', arguments: args }) };
+}
 let gatewayPort, officialPort;
 try {
   downloadPort = await listen(http.createServer((req, res) => {
@@ -323,6 +341,43 @@ try {
   gatewayStatus = 404; gatewayData = { error: { code: 'model_not_found', message: 'API image model unavailable' } }; result = await send(customMixed);
   assert.equal(result.status, 404); assert.equal(result.raw, JSON.stringify(gatewayData));
   checks.push('Automatic API candidates can skip a definitively unavailable model; exhausted API candidates preserve the upstream error');
+
+  // Exercise a real stdio client/server exchange, not an injected Responses tool.
+  const toolRouter = await start('mixed', { imageRouting: 'custom', tool: true });
+  const tool = startImageTool(toolRouter);
+  const init = await tool.rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  assert.match(init.instructions, /Generate one new image/);
+  assert.deepEqual((await tool.rpc('tools/list')).tools.map(t => t.name), ['generate_image']);
+  const beforeTool = count('gateway'), beforeToolOfficial = count('official');
+  const prompt = '生成一张测试插画';
+  assert((await tool.call({ prompt: ' ' })).isError);
+  assert((await tool.call({ prompt, model: 'another-model' })).isError);
+  assert((await tool.call({ prompt, path: '/arbitrary' })).isError);
+  const disabled = startImageTool(customMixed);
+  assert.match((await disabled.call({ prompt })).content[0].text, /403/);
+  const officialOnly = await start('mixed', { entryMode: 'official', imageRouting: 'custom', tool: true });
+  assert.match((await startImageTool(officialOnly).call({ prompt })).content[0].text, /403/);
+  assert.equal(count('gateway'), beforeTool);
+  assert.match((await tool.call({ prompt })).content[0].text, /404/);
+  assert.equal(count('gateway'), beforeTool + 1, 'A failed tool call must not try a second candidate');
+  gatewayStatus = 200; gatewayData = { created: 1780000001, data: [{ b64_json: 'bm90IGFuIGltYWdl' }] };
+  assert((await tool.call({ prompt })).isError);
+  assert(!fs.existsSync(tool.directory));
+  gatewayData = { created: 1780000001, data: [{ b64_json: png }] };
+  const generated = await tool.call({ prompt });
+  assert.deepEqual(generated.content[1], { type: 'image', mimeType: 'image/png', data: png });
+  const saved = path.join(tool.directory, fs.readdirSync(tool.directory)[0]);
+  assert.equal(fs.readFileSync(saved).toString('base64'), png);
+  assert(generated.content[0].text.includes(saved.replaceAll('\\', '/')));
+  const sent = records.at(-1);
+  assert.equal(sent.path, '/v1/images/generations');
+  assert.deepEqual(sent.body, { prompt, n: 1, model: '绘图/任意别名' });
+  assert.equal(sent.headers.authorization, 'Bearer mock-api-key');
+  assert.equal(sent.headers['x-chatgpt-api-image-tool'], undefined);
+  assert.equal(sent.headers['chatgpt-account-id'], undefined);
+  assert.equal(count('official'), beforeToolOfficial);
+  assert.equal(count('gateway'), beforeTool + 3);
+  checks.push('Opt-in MCP generation uses only the custom Images API, validates and saves real bytes, and never silently retries');
 
   gatewayStatus = 200; gatewayData = { created: 1780000001, data: [{ unexpected: 'invalid output' }] };
   const beforeMalformed = count('gateway'); result = await send(customMixed); assert.equal(result.status, 502); assert.equal(JSON.parse(result.raw).error.code, 'invalid_upstream_image_response'); assert.equal(count('gateway'), beforeMalformed + 1);

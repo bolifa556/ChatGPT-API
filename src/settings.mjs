@@ -112,6 +112,7 @@ export function normalizeSettings(value, previous, { allowEmpty = false } = {}) 
   }
   const imageRouting = value.imageRouting ?? previous?.imageRouting ?? (defaultImageModel || legacy?.imageModel ? 'custom' : 'official');
   if (!['official', 'custom'].includes(imageRouting)) throw new Error('请选择官方或自定义生图设置。');
+  const customImageTool = imageRouting === 'custom' && (value.customImageTool ?? previous?.customImageTool) === true;
   const selections = value.imageStrengths ?? previous?.imageStrengths ?? {};
   if (!selections || typeof selections !== 'object' || Array.isArray(selections) || Object.keys(selections).length > 2000) throw new Error('图片强度设置无效。');
   const imageStrengths = {};
@@ -128,7 +129,7 @@ export function normalizeSettings(value, previous, { allowEmpty = false } = {}) 
   }
   // Speed belongs to the native client's per-turn setting. Obsolete console
   // preferences are deliberately ignored, including when loading old files.
-  return { version: 1, providers, preferredProviderId, defaultImageModel, imageRouting, contextOverrides, modelCapacities, strengthOverrides, imageStrengths };
+  return { version: 1, providers, preferredProviderId, defaultImageModel, imageRouting, customImageTool, contextOverrides, modelCapacities, strengthOverrides, imageStrengths };
 }
 export function readSettings(root, env = readEnvFile(path.join(root, 'data/.env'))) {
   const file = settingsPath(root);
@@ -189,6 +190,17 @@ export function redact(text, value, extra = []) {
   return String(text);
 }
 export const publicModelId = (providerId, modelId) => providerId === 'default' ? modelId : '@' + providerId + '/' + modelId;
+
+// Temporary native client configuration for the macOS and Linux launchers.
+// Never replace a user-owned server or extend an inline TOML map.
+export function imageToolConfig(ctx, port, original) {
+  if (/\bchatgpt_api_images\b|\bmcp_servers["']?\s*=/.test(original) || !fs.existsSync(settingsPath(ctx.root))) return null;
+  if (!readSettings(ctx.root).customImageTool) return null;
+  const name = 'mcp_servers.chatgpt_api_images';
+  const args = [path.join(ctx.root, 'src/image-tool.mjs'), String(port), path.join(ctx.home, 'generated_images/chatgpt-api')];
+  return { name, body: ['[' + name + ']', 'command = ' + JSON.stringify(ctx.node),
+    'args = ' + JSON.stringify(args), 'tool_timeout_sec = 900', '', ''].join('\n') };
+}
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {

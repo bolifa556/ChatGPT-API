@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { zstdCompressSync } from 'node:zlib';
 import { repairThreadProviders, restoreThreadProviders } from '../src/repair-thread-providers.mjs';
 import { rolloutBytes } from '../src/rollout-index.mjs';
+import { readSettings, saveSettings } from '../src/settings.mjs';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-provider-compat-'));
 const home = fs.realpathSync(root);
@@ -200,7 +201,27 @@ try {
     fs.writeFileSync(projected.config, fs.readFileSync(projected.config, 'utf8').replace('zh-CN', 'en-US'));
     applyConfig(projected); restoreConfig(projected);
     assert(fs.readFileSync(projected.config, 'utf8').includes('localeOverride = "en-US"'), platform + ' discarded a preference edited before reconfiguration');
+
+    saveSettings(area, { ...readSettings(area), imageRouting: 'custom', customImageTool: true });
+    const server = '[mcp_servers.chatgpt_api_images]';
+    fs.writeFileSync(projected.config, original); applyConfig(projected);
+    const active = fs.readFileSync(projected.config, 'utf8');
+    assert(active.includes(server) && active.includes('command = ' + JSON.stringify(projected.node)));
+    assert(active.includes('args = ' + JSON.stringify([path.join(area, 'src/image-tool.mjs'), '8102', path.join(native, 'generated_images/chatgpt-api')])));
+    fs.writeFileSync(projected.config, active.replace('zh-CN', 'en-US')); restoreConfig(projected);
+    const restored = fs.readFileSync(projected.config, 'utf8');
+    assert(!restored.includes(server) && restored.includes('en-US'));
+    if (platform === 'macos') {
+      applyConfig(projected, { entryMode: 'official', mode: 'mixed' });
+      assert(!fs.readFileSync(projected.config, 'utf8').includes(server)); restoreConfig(projected);
+    }
+    for (const config of ['mcp_servers = {}\n', '[mcp_servers."chatgpt_api_images"]\ncommand = "user-owned"\n']) {
+      fs.writeFileSync(projected.config, config); applyConfig(projected);
+      assert(!fs.readFileSync(projected.config, 'utf8').includes('image-tool.mjs')); restoreConfig(projected);
+      assert.equal(fs.readFileSync(projected.config, 'utf8'), config);
+    }
   }
+  checks.push('Temporary macOS/Linux image tools honor the selected port, entry and pre-existing MCP servers');
   checks.push('macOS/Linux runtime configuration restores exact bytes or original absence, with no leftover provider definitions');
   console.log(JSON.stringify({ passed: true, checks }));
 } finally {

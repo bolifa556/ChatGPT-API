@@ -99,6 +99,29 @@ Write-Utf8File $config $bareNative
 Apply-LauncherConfig $fixture $config 'mixed' 'http://127.0.0.1:8102/v1' ''
 Restore-LauncherConfig $fixture $config
 Assert ([IO.File]::ReadAllText($config) -ceq $bareNative) 'Runtime provider definitions remained in the original native configuration.'
+$settingsFile = Join-Path $fixture 'data\providers.json'
+$imageTable = 'mcp_servers.chatgpt_api_images'
+Write-Utf8File $settingsFile '{"imageRouting":"custom","customImageTool":true}'
+foreach ($entry in @('api','apionly','official')) {
+    Write-Utf8File $config $bareNative
+    Apply-LauncherConfig $fixture $config 'mixed' 'http://127.0.0.1:8456/v1' '' $entry
+    $text = [IO.File]::ReadAllText($config)
+    $tool = Get-TableText $text $imageTable
+    if ($entry -eq 'official') { Assert (-not $tool) 'Official entry exposed the custom image tool.' }
+    else {
+        Assert ($tool.Contains('image-tool.mjs') -and $tool.Contains('"8456"')) 'Image MCP command missing or wrong loopback port.'
+        Assert (-not $tool.Contains('approval_mode')) 'The launcher must not grant automatic approvals.'
+    }
+    Write-Utf8File $config $text.Replace('zh-CN','en-US')
+    Restore-LauncherConfig $fixture $config
+    Assert ([IO.File]::ReadAllText($config) -ceq $bareNative.Replace('zh-CN','en-US')) 'Temporary MCP registration did not restore cleanly.'
+}
+$userMcp = "[mcp_servers.chatgpt_api_images]" + [Environment]::NewLine + 'command = "user-owned"'
+Write-Utf8File $config ($bareNative + $userMcp)
+Apply-LauncherConfig $fixture $config 'mixed' 'http://127.0.0.1:8456/v1' '' 'api'
+Assert ((Get-TableText ([IO.File]::ReadAllText($config)) $imageTable).TrimEnd() -ceq $userMcp) 'Existing user MCP server was replaced.'
+Restore-LauncherConfig $fixture $config
+Write-Utf8File $settingsFile '{"imageRouting":"custom","customImageTool":false}'
 $embeddedInstructions = @'
 developer_instructions = """
 Preserve this literal example:

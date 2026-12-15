@@ -82,6 +82,14 @@ function imageBytes(result) {
   return { bytes, format };
 }
 
+export function saveGeneratedImage(directory, result) {
+  const { bytes, format } = imageBytes(result);
+  const digest = crypto.createHash('sha256').update(bytes).digest('hex');
+  const file = path.join(directory, digest + '.' + format);
+  save(file, bytes);
+  return { file, digest, format };
+}
+
 // Hosted Responses image results are not native image_gen tool results. Deliver
 // the same bytes as an assistant image, with a local display reference and image
 // content for the client's next-turn image lookup. Never generate again here.
@@ -110,10 +118,7 @@ export class ResponseImages {
         if (entry.result !== item.result) throw invalid('The same image item returned conflicting results.');
         return entry.message;
       }
-      const { bytes, format } = imageBytes(item.result);
-      const digest = crypto.createHash('sha256').update(bytes).digest('hex');
-      const file = path.join(this.directory, digest + '.' + format);
-      save(file, bytes);
+      const { file, digest, format } = saveGeneratedImage(this.directory, item.result);
       const { result, ...metadata } = item;
       metadata.id ??= 'ig_' + entry.id.slice(4);
       metadata.status ??= 'completed';

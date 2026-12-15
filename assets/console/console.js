@@ -453,7 +453,8 @@ function render(result) {
   $('#version').textContent = 'v' + result.version;
   $('#add-source').disabled = $('#refresh-models').disabled = $('#check-update').disabled = false;
   renderSourceFilters();
-  setChoices($('#image-routing'), [{ value: 'official', label: '官方生图设置' }, { value: 'custom', label: '自定义生图设置' }], draft.imageRouting);
+  setChoices($('#image-routing'), [{ value: 'official', label: '官方生图设置' }, { value: 'custom', label: '自定义生图设置' },
+    { value: 'tool', label: '自定义 + 生图工具' }], draft.customImageTool ? 'tool' : draft.imageRouting);
   renderSources(); renderModels(); updateCounts();
 }
 function view(name) {
@@ -473,7 +474,12 @@ $('#add-source').onclick = () => {
   renderSources(); renderSourceFilters(); updateCounts(); $('.source-card:last-child [data-field=baseUrl]').focus();
 };
 $('#model-search').oninput = renderModels; $('#model-source-filter').onchange = renderModels;
-$('#image-routing').onchange = () => { draft.imageRouting = $('#image-routing').value; changed(); };
+$('#image-routing').onchange = () => {
+  const choice = $('#image-routing').value;
+  draft.customImageTool = choice === 'tool';
+  draft.imageRouting = draft.customImageTool ? 'custom' : choice;
+  changed();
+};
 $('#refresh-models').onclick = async () => {
   if (await flush() && !$('#refresh-models').disabled) await refreshCatalog(true);
 };
