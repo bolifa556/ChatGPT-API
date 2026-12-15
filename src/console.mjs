@@ -92,7 +92,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
       const selected = settings.defaultImageModel;
       const configuredImage = [profile.imageModel, profile.imageEditModel].includes(model._upstreamId)
         || selected?.providerId === profile.id && selected.modelId === model._upstreamId;
-      const image = imageCapabilities(configuredImage ? { ...model, type: 'image' } : model);
+      const image = imageCapabilities(configuredImage ? { ...model, _configuredImage: true } : model);
       const key = overrideKey(profile.id, model._upstreamId);
       const capacity = settings.modelCapacities[key] || record?.capacity || DEFAULT_CONTEXT_WINDOW;
       const leaf = model._upstreamId.split('/').at(-1).toLowerCase();
@@ -133,7 +133,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
       const statuses = pool.saved.statuses || [];
       const imageModels = pool.models.map(model => {
         const profile = pool.profile(model._providerId);
-        return [profile.imageModel, profile.imageEditModel].includes(model._upstreamId) ? { ...model, type: 'image' } : model;
+        return [profile.imageModel, profile.imageEditModel].includes(model._upstreamId) ? { ...model, _configuredImage: true } : model;
       });
       return { version, officialEntryAvailable: process.platform !== 'linux', configurationSaved: fs.existsSync(path.join(root, 'data/providers.json')), settings: publicSettings(settings), models: models(pool), runtime: await runtime(),
         automaticImageModels: automaticImageCandidates(imageModels, 'generations', 'gpt-image-2').map(model => model.id),

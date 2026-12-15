@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { getRoot } from './toml-edit.mjs';
 
 export const DEFAULT_CONTEXT_WINDOW = 1000000;
 export const MAX_DEFAULT_CONTEXT_WINDOW = 500000;
@@ -68,6 +69,30 @@ export function rememberContexts({ file, base, models, pool, write }) {
     }
   }
   return cache;
+}
+// Mixed mode removes global limits to let each API model use its own window.
+// Project the user's limits onto official entries only, never the source cache.
+export function officialContext(models, config, original = '') {
+  function setting(key) {
+    const line = (config.includes(key) && getRoot(config, key)) ||
+      (original.includes(key) && getRoot(original, key));
+    if (!line) return;
+    const digits = line.match(/=\s*\+?(\d(?:_?\d)*)\s*(?:#.*)?\s*$/)?.[1];
+    return digits && tokenCount(digits.replaceAll('_', ''));
+  }
+  const window = setting('model_context_window');
+  const compact = setting('model_auto_compact_token_limit');
+  if (!window && !compact) return models;
+  return models.map(model => {
+    const result = { ...model };
+    if (window) {
+      result.context_window = window;
+      result.max_context_window = Math.max(window, model.max_context_window ?? 0);
+      result.auto_compact_token_limit = null;
+    }
+    if (compact) result.auto_compact_token_limit = compact;
+    return result;
+  });
 }
 export function applyContext(model, record, { override, capacity } = {}) {
   const known = tokenCount(capacity) || tokenCount(record?.capacity) || DEFAULT_CONTEXT_WINDOW;

@@ -14,14 +14,14 @@ import WebSocket from 'ws';
 import { atomicPrivate } from './settings.mjs';
 import { errorDetails, describeError } from './diagnostics.mjs';
 
-const quotaGuard = /(?<![\w$])([A-Za-z_$][\w$]*)="local"===([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\|\|\(0,([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g;
-const quotaAssetRevision = 10;
+const quotaGuard = /(?<![\w$])([A-Za-z_$][\w$]*)="local"===([A-Za-z_$][\w$]*)&&([A-Za-z_$][\w$]*)\|\|(?:\(0,[\w$]+\.[\w$]+\)|[\w$]+\.[\w$]+)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)\)/g;
+const quotaAssetRevision = 11;
 const escaped = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 function scopeContextWindow(source, key) {
   if (!source.includes('"tokenUsageInfo"')) return { text: source, count: 0 };
   const identifier = '[A-Za-z_$][\\w$]*';
-  const atoms = new RegExp('(' + identifier + ')=\\(0,' + identifier + '\\.(?:tv|t)\\)\\("tokenUsageInfo"\\)', 'g');
-  const modelSelector = new RegExp('(' + identifier + ')=\\(0,(' + identifier + ')\\.i1\\)\\((' + identifier + ')\\.u,\\((' + identifier + '),\\{get:(' + identifier + ')\\}\\)=>\\5\\(' + identifier + ',\\4\\)\\?\\.model\\?\\?null\\)', 'g');
+  const atoms = /([\w$]+)=(?:\(0,[\w$]+\.(?:tv|t)\)|[\w$]+\.t)\("tokenUsageInfo"\)/g;
+  const modelSelector = new RegExp('(' + identifier + ')=(\\(0,' + identifier + '\\.i1\\)|' + identifier + '\\.i)\\((' + identifier + ')\\.u,\\((' + identifier + '),\\{get:(' + identifier + ')\\}\\)=>\\5\\(' + identifier + ',\\4\\)\\?\\.model\\?\\?null\\)', 'g');
   let text = source, count = 0;
   for (const atom of [...source.matchAll(atoms)].reverse()) {
     const before = source.slice(Math.max(0, atom.index - 2400), atom.index);
@@ -29,11 +29,11 @@ function scopeContextWindow(source, key) {
     if (!model || before.slice(model.index + model[0].length).includes(';')) continue;
     const [, selected, hooks, scope, thread, get] = model;
     const read = get + '(' + atom[1] + ',{hostId:' + get + '(';
-    const prefix = ',(' + identifier + ')=\\(0,' + escaped(hooks) + '\\.i1\\)\\(' + escaped(scope) + '\\.u,\\(' + escaped(thread) + ',\\{get:' + escaped(get) + '\\}\\)=>';
-    const original = new RegExp('^' + prefix + 'null==' + escaped(thread) + '\\?null:' + escaped(read) + '(' + identifier + ')\\.qX,' + escaped(thread) + '\\),threadId:' + escaped(thread) + '\\}\\)\\)');
+    const prefix = ',(' + identifier + ')=' + escaped(hooks) + '\\(' + escaped(scope) + '\\.u,\\(' + escaped(thread) + ',\\{get:' + escaped(get) + '\\}\\)=>';
+    const original = new RegExp('^' + prefix + 'null==' + escaped(thread) + '\\?null:' + escaped(read) + '(' + identifier + '\\.qX?),' + escaped(thread) + '\\),threadId:' + escaped(thread) + '\\}\\)\\)');
     const offset = atom.index + atom[0].length, match = source.slice(offset).match(original);
     if (!match) continue;
-    const host = get + '(' + match[2] + '.qX,' + thread + ')';
+    const host = get + '(' + match[2] + ',' + thread + ')';
     const readUsage = get + '(' + atom[1] + ',{hostId:' + host + ',threadId:' + thread + '})';
     const body = [
       '{if(null==' + thread + ')return null;',
@@ -87,7 +87,7 @@ function scopeComposerSubmission(source, key) {
     const before = source.slice(start, component.index);
     // The current renderer wraps the quota selector in a second hook and
     // memoizes an array that also contains literal false placeholders.
-    const hook = '\\(0,' + identifier + '\\.' + identifier + '\\)\\(';
+    const hook = '(?:\\(0,' + identifier + '\\.' + identifier + '\\)|' + identifier + '\\.' + identifier + ')\\(';
     const reads = new RegExp(variable + '(' + identifier + ')=' + hook + '(?:' + hook + ')?(' + identifier + ')\\.o,(' + identifier + ')\\)', 'g');
     const selectors = [...before.matchAll(reads)].filter(match =>
       new RegExp(variable + escaped(match[2]) + '=' + identifier + '\\("a6kU"\\)').test(source));
@@ -161,7 +161,7 @@ export function scopeNativeQuota(source, key) {
     return { text: source, count: 0, quotaCount: 0, fastCount: 0, submitCount: 0, legacySubmitCount: 0, contextCount: 0 };
   }
   let quotaCount = 0, fastCount = 0;
-  let text = source.replace(quotaGuard, (match, output, host, _blocked, _module, _method, _limits, model, offset) => {
+  let text = source.replace(quotaGuard, (match, output, host, _blocked, _limits, model, offset) => {
     const next = source.slice(offset + match.length, offset + match.length + 1000);
     if (!next.includes('sendBlocked:' + output) || !next.includes('rateLimitWarningThreshold:')) return match;
     quotaCount++;
@@ -177,19 +177,35 @@ export function scopeNativeQuota(source, key) {
     fastCount++;
     return output + '=(' + match.slice(output.length + 1) + '||("local"===' + host + '&&globalThis[' + JSON.stringify(key) + ']?.models?.size>0))';
   });
+  function tierAccess(output, host, native) {
+    const state = 'globalThis[' + JSON.stringify(key) + ']';
+    const gateway = '"local"===' + host + '&&' + state + '?.models?.size>0';
+    const access = '{fast:true,ultrafast:true}';
+    fastCount++;
+    return output + '=(' + gateway + '&&' + state + '.gatewayOnly?' + access + ':(' + native + ')??(' + gateway + '?' + access + ':null))';
+  }
   const currentFastGuard = /(?<![\w$])([\w$]+)=\(0,[\w$]+\.[\w$]+\)\(([\w$]+)\),([\w$]+)=\1\?\.authMethod==="chatgpt"\|\|\1\?\.authMethod==="personalAccessToken"\|\|\1\?\.authMethod==="amazonBedrock",([\w$]+)=\1\?\.authMethod\?\?null;/g;
   for (const match of [...text.matchAll(currentFastGuard)].reverse()) {
     const next = text.slice(match.index + match[0].length, match.index + match[0].length + 850);
     const result = next.match(new RegExp('(?<![\\w$])([\\w$]+)=' + escaped(match[3]) + '&&!([\\w$]+)&&null!=[\\w$]+\\?\\(0,[\\w$]+\\.W6\\)\\([\\w$]+\\):null'));
     if (!result || !next.includes('serviceTierAccess:')) continue;
     const native = result[0].slice(result[1].length + 1);
-    const state = 'globalThis[' + JSON.stringify(key) + ']';
-    const gateway = '"local"===' + match[2] + '&&' + state + '?.models?.size>0';
-    const allowed = '{fast:true,ultrafast:true}';
-    const replacement = result[1] + '=(' + gateway + '&&' + state + '.gatewayOnly?' + allowed + ':(' + native + ')??(' + gateway + '?' + allowed + ':null))';
+    const replacement = tierAccess(result[1], match[2], native);
     const start = match.index + match[0].length + result.index;
     text = text.slice(0, start) + replacement + text.slice(start + result[0].length);
-    fastCount++;
+  }
+  // 26.1212 memoizes the auth check and calls the tier decoder directly.
+  // Change only the resolved access value, leaving the native query untouched.
+  if (text.includes('serviceTierAccess:') && text.includes('"amazonBedrock"')) {
+    const decoder = /(?<![\w$])([\w$]+)=([\w$]+)&&!([\w$]+)&&null!=([\w$]+)\?[\w$]+\.[\w$]+\(\4\):null/g;
+    text = text.replace(decoder, (match, output, enabled, loading, data, offset) => {
+      const before = text.slice(Math.max(0, offset - 700), offset);
+      const host = before.match(/authMethod:[\w$]+,hostId:([\w$]+)\}[^;]{0,120};let\{data:[\w$]+,isPending:/)?.[1];
+      if (!host || !before.includes('data:' + data + ',isPending:') ||
+          !before.includes('let ' + enabled + '=') || !before.includes('?.authMethod??null') ||
+          !text.slice(offset, offset + 550).includes(',isLoading:' + loading + ',retry:')) return match;
+      return tierAccess(output, host, match.slice(output.length + 1));
+    });
   }
   const submission = scopeComposerSubmission(text, key);
   const context = scopeContextWindow(submission.text, key);
@@ -250,7 +266,7 @@ export function nativeQuotaAssets(archive, cacheFile = '', includeSource = true)
         if (location.size > scratch.length) scratch = Buffer.allocUnsafe(location.size);
         const contents = readAsset(fd, location, scratch);
         const quota = contents.includes('sendBlocked:') && contents.includes('rateLimitWarningThreshold:');
-        const fast = contents.includes('serviceTierAccess:') && contents.includes('authMethod==="amazonBedrock"');
+        const fast = contents.includes('serviceTierAccess:') && contents.includes('"amazonBedrock"');
         const composer = (contents.includes('submitDisabledReasons:') || contents.includes('submitDisabled:'))
           && (contents.includes('"reserve-limit"') || contents.includes('"eLmE"') || contents.includes('"a6kU"') || contents.includes('selectedModel:'));
         const context = contents.includes('"tokenUsageInfo"');

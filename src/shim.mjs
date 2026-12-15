@@ -16,7 +16,7 @@ import { decodedStream, ssePackets, encodeSse, isSseControl } from './sse.mjs';
 import { forwardImages, imageOnlyModel, imageCapabilities } from './image-compat.mjs';
 import { ResponseImages, restoreHostedImageHistory } from './responses-images.mjs';
 import { NativeWebSearch } from './native-web-search.mjs';
-import { rememberContexts, contextKey, applyContext } from './model-context.mjs';
+import { rememberContexts, contextKey, applyContext, officialContext } from './model-context.mjs';
 import { officialDispatcherFor, readEncodedBody, outgoingBody, writeChunk, writeWebSocket, relayClose,
   requestWithAbort as request, protocolError, releaseResponseBody, drainResponseTail, RESPONSE_TIMEOUTS, MAX_REQUEST_BYTES,
   gatewayResponseHeaders, FORWARDED_NATIVE_HEADERS, normalizeGatewayTransport, gatewayDispatcherFor,
@@ -183,6 +183,19 @@ async function refreshCatalog() {
   return refreshInFlight;
 }
 let preparedModelIds;
+function desktopOfficialModels() {
+  if (entryMode !== 'api' || !catalog.official.length) return catalog.official;
+  const file = path.join(codexHome, 'config.toml');
+  let config = '';
+  try { config = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''); }
+  catch (e) { if (e.code !== 'ENOENT') throw e; }
+  // Both launchers restore config.toml before --prepare --launcher. Only a
+  // later refresh may need the original lines from the existing journal.
+  if (preparingLauncher) return officialContext(catalog.official, config);
+  const state = readJson(path.join(dataDir, 'state', process.platform === 'win32' ? 'launcher-state.json' : 'config.json'));
+  const original = state?.active && state.configPath && !path.relative(state.configPath, file) ? state.original : '';
+  return officialContext(catalog.official, config, original ?? '');
+}
 function writeDesktopCatalog() {
   const levelsPath = path.join(cacheDir, 'reasoning-levels.json');
   let levels;
@@ -246,7 +259,7 @@ function writeDesktopCatalog() {
   });
   const gatewayText = JSON.stringify({ models: gateway }, null, 2) + '\n';
   atomic(path.join(cacheDir, 'models-gateway.json'), gatewayText);
-  const desktop = mode === 'mixed' ? [...catalog.official, ...gateway] : gateway;
+  const desktop = mode === 'mixed' ? [...desktopOfficialModels(), ...gateway] : gateway;
   atomic(path.join(cacheDir, 'models-smr.json'), desktop === gateway ? gatewayText : { models: desktop });
   if (preparingLauncher) preparedModelIds = desktop.map(model => model.slug);
 }
@@ -648,7 +661,7 @@ async function handleHttp(req, res) {
           const profile = sources.profile(model._providerId || 'default'), original = model._upstreamId || model.id;
           const selected = sources.settings.defaultImageModel;
           return profile && ([profile.imageModel, profile.imageEditModel].includes(original)
-            || selected?.providerId === profile.id && selected.modelId === original) ? { ...model, type: 'image' } : model;
+            || selected?.providerId === profile.id && selected.modelId === original) ? { ...model, _configuredImage: true } : model;
         }),
         resolveGateway: model => {
           const selected = sources.target(model.id);

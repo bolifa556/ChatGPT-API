@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import assert from 'node:assert/strict';
-import { DEFAULT_CONTEXT_WINDOW, reportedCapacity, tokenCount, contextKey, rememberContexts, applyContext } from '../src/model-context.mjs';
+import { DEFAULT_CONTEXT_WINDOW, reportedCapacity, tokenCount, contextKey, rememberContexts, applyContext, officialContext } from '../src/model-context.mjs';
 
 const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'chatgpt-context-'));
 const file = path.join(fixture, 'context.json'), base = 'https://gateway.invalid/v1';
@@ -28,6 +28,13 @@ try {
     { id: 'GPT/gpt-fixture' }, { id: 'vllm/large', max_model_len: 32768 }];
   const official = [{ slug: 'gpt-fixture', context_window: 272000, max_context_window: 1000000 }];
   const originalOfficial = structuredClone(official);
+  assert.equal(officialContext(official, '[profile]\nmodel_context_window = 500000'), official);
+  const thresholdOnly = officialContext(official, 'model_auto_compact_token_limit = 175_000 # custom');
+  assert.deepEqual(thresholdOnly, [{ ...official[0], auto_compact_token_limit: 175000 }]);
+  const windows = officialContext([...official, { slug: 'gpt-6.3-astra', context_window: 272000 }],
+    'model_context_window = 720000', 'model_context_window = 631000\nmodel_auto_compact_token_limit = 492000');
+  assert.deepEqual(windows.map(m => [m.context_window, m.auto_compact_token_limit]), [[720000,492000],[720000,492000]]);
+  assert.equal(windows[0].max_context_window, 1000000);
   let cache = rememberContexts({ file, base, models, official, known });
   for (const { id } of models) {
     const record = cache.entries[contextKey(base, id)];

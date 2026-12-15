@@ -87,8 +87,8 @@ try {
 } finally { Remove-Item Function:Get-FileHash }
 $config=Join-Path $fixture 'config.toml'
 $baseline="model = `"gpt-6-sol`"`r`nmodel_reasoning_effort = `"ultra`"`r`n[app]`r`nlocaleOverride = `"zh-CN`"`r`nshowMax = true`r`n"
-$baseline=Set-RootLine $baseline 'model_context_window' "model_context_window = 500000`r`n"
-$baseline=Set-RootLine $baseline 'model_auto_compact_token_limit' "model_auto_compact_token_limit = 400000`r`n"
+$baseline=Set-RootLine $baseline 'model_context_window' "model_context_window = 631_000 # user window`r`n"
+$baseline=Set-RootLine $baseline 'model_auto_compact_token_limit' "model_auto_compact_token_limit = 492000 # user threshold`r`n"
 $baseline=Set-LauncherProvider $baseline 'chatgpt_api_launcher' 'http://127.0.0.1:8102/v1' $fixture $false
 $models=@{models=@(@{slug='gpt-6-sol'},@{slug='Example/model'})}
 $catalog=Get-LauncherDataPath $fixture 'models-smr.json'
@@ -144,6 +144,12 @@ foreach($mode in @('mixed','gateway')) {
     Write-Utf8File $config ([IO.File]::ReadAllText($config).Replace('zh-CN','en-US'))
     Restore-LauncherConfig $fixture $config
     Assert ([IO.File]::ReadAllText($config) -ceq $baseline.Replace('zh-CN','en-US')) 'User preferences were overwritten.'
+    Apply-LauncherConfig $fixture $config $mode 'http://127.0.0.1:8102/v1' 'https://example.invalid/v1'
+    $changed = Set-RootLine ([IO.File]::ReadAllText($config)) 'model_context_window' "model_context_window = 720000 # new window`r`n"
+    Write-Utf8File $config $changed
+    Restore-LauncherConfig $fixture $config
+    $restored = [IO.File]::ReadAllText($config)
+    Assert ($restored.Contains('720000 # new window') -and $restored.Contains('492000 # user threshold')) 'Edited window or original threshold lost.'
 }
 Write-Utf8File $catalog ($models|ConvertTo-Json -Depth 5)
 Write-Utf8File $config (Set-RootString $baseline 'model' 'Example/model')
@@ -160,7 +166,7 @@ Assert ((Get-TableText $officialApplied 'model_providers.chatgpt_api_launcher').
 Assert ((Get-TableText $officialApplied 'model_providers.chatgpt_api_launcher').Contains('requires_openai_auth = true')) 'Official entry lost native sign-in.'
 Assert (-not (Get-TableText $officialApplied 'model_providers.chatgpt_api_launcher.auth')) 'Official compatibility must not use a gateway API key helper.'
 Assert (-not (Get-RootString $officialApplied 'model_catalog_json')) 'Official entry should use the native rich model catalog.'
-Assert ((Get-RootLine $officialApplied 'model_context_window').Contains('500000')) 'Official entry must retain native context settings.'
+Assert ((Get-RootLine $officialApplied 'model_context_window').Contains('631_000')) 'Official entry must retain native context settings.'
 Assert ($officialApplied.Contains('localeOverride = "zh-CN"')) 'Official entry changed language preference.'
 Assert ((Get-TableText $officialApplied 'model_providers.smr').Contains('http://127.0.0.1:8102/v1')) 'Legacy provider bypassed compatibility.'
 Assert ((Read-LauncherState $fixture).entryMode -eq 'official') 'Entry mode was not journaled.'

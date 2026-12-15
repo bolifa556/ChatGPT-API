@@ -6,24 +6,26 @@ const fail = (message, code, status = 400) => Object.assign(new Error(message), 
 const ok = status => status >= 200 && status < 300;
 const leaf = id => id.split('/').at(-1);
 const imageFamily = id => /^(?:gpt-image(?:-|$)|dall-e(?:-|$)|imagen(?:-|\d|$)|qwen-image(?:-|$)|flux(?:[-.\d]|$)|stable-(?:diffusion|image)(?:-|$)|sdxl(?:-|$)|seedream(?:-|$)|hunyuan-image(?:-|$)|grok-imagine(?:-image|-\d|$))|^gemini-.*-image(?:-|$)/i.test(leaf(id));
-const imageEndpoint = value => /(?:^|[/:_.-])(?:images?[/:_.-](?:generations?|edits?)|image[_.-](?:generation|edit))(?:$|[/:_.-])/i.test(value);
+const list = value => Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+const outputs = model => list(model.output_modalities ?? model.architecture?.output_modalities);
 
 // /models often lists only IDs. Keep capability metadata when present, and
 // allow an explicitly configured model for aliases with no discoverable type.
 export function imageCapabilities(model) {
-  const endpoints = Array.isArray(model.supported_endpoints) ? model.supported_endpoints : null;
   const caps = model.capabilities;
-  const names = Array.isArray(caps) ? caps : caps && typeof caps === 'object' ? Object.keys(caps).filter(key => caps[key] === true) : [];
-  const outputs = model.output_modalities || model.architecture?.output_modalities || [];
-  const generation = endpoints?.some(e => /images?[/:_.-]generations?|image[_.-]generation/i.test(e)) || names.includes('image_generation');
-  const editing = endpoints?.some(e => /images?[/:_.-]edits?|image[_.-]edit/i.test(e)) || names.includes('image_edit');
-  const known = generation || editing || outputs.includes('image') || ['image', 'image_generation'].includes(model.type) || imageFamily(model.id);
-  const explicitImages = endpoints?.some(imageEndpoint) || names.includes('image_generation') || names.includes('image_edit');
-  return { known, generation: explicitImages ? !!generation : known, editing: explicitImages ? !!editing : known };
+  const names = caps && typeof caps === 'object' && !Array.isArray(caps)
+    ? Object.keys(caps).filter(k => caps[k] === true || caps[k] && typeof caps[k] === 'object' && caps[k].enabled !== false && caps[k].supported !== false)
+    : list(caps);
+  const declared = [...list(model.supported_endpoints), ...names, model.model_info?.mode];
+  const generation = declared.some(e => /(?:^|[/:_.-])images?[/:_.-]generations?\/?$/i.test(e));
+  const editing = declared.some(e => /(?:^|[/:_.-])images?[/:_.-]edit(?:s|ing)?\/?$/i.test(e));
+  if (generation || editing) return { known: true, generation, editing };
+  if (model.type === 'image_edit') return { known: true, generation: false, editing: true };
+  const known = model._configuredImage === true || outputs(model).includes('image') || ['image', 'image_generation'].includes(model.type) || imageFamily(model.id);
+  return { known, generation: known, editing: known };
 }
 export function imageOnlyModel(model) {
-  const outputs = model.output_modalities || model.architecture?.output_modalities || [];
-  if (outputs.includes('text') || model.supported_endpoints?.some(e => /chat|responses/i.test(e))) return false;
+  if (outputs(model).includes('text') || list(model.supported_endpoints).some(e => /chat|responses/i.test(e))) return false;
   return imageCapabilities(model).known;
 }
 function requestedImage(models, requested, nativeDefault) {
@@ -58,6 +60,9 @@ export function imageCandidates(models, env, operation, requested, { nativeDefau
     const caps = imageCapabilities(model);
     if (!caps.known || caps[capability]) return [model];
     if (operation !== 'edits' || env.IMAGE_EDIT_MODEL) throw fail('Configured image model does not advertise ' + operation + ': ' + configured, 'no_gateway_image_model');
+    // Editing sends the original images. Keep automatic alternatives on the selected source.
+    const provider = model._providerId ?? 'default';
+    return automaticImageCandidates(models.filter(m => (m._providerId ?? 'default') === provider), operation, requested);
   }
   return automaticImageCandidates(models, operation, requested);
 }
@@ -73,8 +78,10 @@ export function imageModelUnavailable(status, data) {
     /(?:model|image generation|image editing|images endpoint).*(?:not found|not available|unavailable|not supported|unsupported|no access|access denied)|(?:unknown|unsupported) model/i.test(message);
 }
 function imageEditNeedsMultipart(result) {
-  if (result.status !== 400 || result.data?.data?.length) return false;
+  if (result.data?.data?.length) return false;
   const error = result.data?.error || {}, code = error.code || error.type;
+  if (result.status === 415) return !code || /^(unsupported_media_type|invalid_content_type|invalid_request_error)$/.test(code);
+  if (result.status !== 400) return false;
   if (code && !['invalid_request_error', 'missing_required_parameter', 'missing_required_field'].includes(code)) return false;
   if (error.param && !['image', 'image[]', 'image_url'].includes(error.param)) return false;
   // Older Images endpoints reject the native JSON `images` field before
@@ -171,9 +178,19 @@ async function gatewayBody(original, model, operation, env, dispatcher, signal, 
   return { body: Buffer.from(await encoded.arrayBuffer()), contentType: encoded.headers.get('content-type'), imageOptions };
 }
 async function nativeImageResponse(data, dispatcher, signal) {
-  if (!Number.isInteger(data?.created) || !Array.isArray(data.data) || !data.data.length) throw fail('Image API did not return a valid Images response with created and data.', 'invalid_upstream_image_response', 502);
+  if (!Array.isArray(data?.data) || !data.data.length) throw fail('Image API did not return image data.', 'invalid_upstream_image_response', 502);
   let changed = false;
+  if (!Number.isInteger(data.created)) {
+    const timestamp = Number(data.created ?? data.created_at);
+    data.created = Number.isSafeInteger(timestamp) && timestamp > 0 ? timestamp : Math.floor(Date.now() / 1000);
+    changed = true;
+  }
   for (const image of data.data) {
+    if (!image || typeof image !== 'object') throw fail('Invalid image entry.', 'invalid_upstream_image_response', 502);
+    if (typeof image.b64_json === 'string' && image.b64_json.startsWith('data:image/')) {
+      image.b64_json = image.b64_json.replace(/^data:image\/[\w.+-]+;base64,/i, '');
+      changed = true;
+    }
     if (typeof image.b64_json === 'string' && image.b64_json) continue;
     if (typeof image.url !== 'string' || !image.url) throw fail('Image API returned neither b64_json nor an image URL.', 'invalid_upstream_image_response', 502);
     image.b64_json = (await imageBytes(image.url, dispatcher, signal)).bytes.toString('base64'); changed = true;

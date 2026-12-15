@@ -35,7 +35,7 @@ for (const name of ['model-template.json','reasoning-levels.json','model-context
 for(const name of ['Common.ps1','Package-Paths.ps1','Launcher-State.ps1','Router-Control.ps1','shim.mjs','transport.mjs','response-state.mjs','settings.mjs','gateway-sources.mjs','history-compat.mjs','non-gpt-compat.mjs','chat-compat.mjs','sse.mjs','image-compat.mjs','responses-images.mjs','native-web-search.mjs','search-compat.mjs','model-context.mjs','model-strength.mjs','gateway-recovery.mjs','toml-edit.mjs'])fs.copyFileSync(path.join(root,'src',name),path.join(fixture,'src',name));
 fs.copyFileSync(path.join(root,'Read-ApiKey.ps1'),path.join(fixture,'Read-ApiKey.ps1'));
 const official = { ...JSON.parse(fs.readFileSync(path.join(root,'assets/model-template.json'),'utf8')).models[0], slug:'gpt-6-astra', supported_in_api:true };
-if(contextProbe){official.slug='gpt-6.1-sol';delete official.max_context_window;}
+if(contextProbe){official.slug='gpt-6.3-astra';official.context_window=272000;official.max_context_window=1000000;}
 // Only this synthetic endpoint advertises audio to exercise native serialization.
 // The production catalog is not changed or claimed to have audio capability.
 if(extended)official.input_modalities=[...new Set([...(official.input_modalities||[]),'audio'])];
@@ -147,6 +147,10 @@ const server=http.createServer(async(req,res)=>{
       const call=items.find(i=>i.type==='function_call'),message=items.find(i=>i.type==='message');
       const chunk={id:'chat_'+serial,created:1,model:body.model,choices:[{index:0,delta:{reasoning_content:'  SAME_ORIGINAL_THOUGHT\n',...(message?{content:message.content[0].text}:{}),...(call?{tool_calls:[{index:0,id:call.call_id,type:'function',function:{name:call.name,arguments:call.arguments}}]}:{})}}]};
       res.write('data: '+JSON.stringify(chunk)+'\n\n');res.write('data: '+JSON.stringify({...chunk,choices:[{index:0,delta:{},finish_reason:call?'tool_calls':'stop'}]})+'\n\n');
+      if(contextProbe){
+        assert.equal(body.stream_options?.include_usage,true);
+        res.write('data: '+JSON.stringify({id:chunk.id,model:body.model,choices:[],usage:{prompt_tokens:200,completion_tokens:20,total_tokens:220}})+'\n\n');
+      }
     }else events(body,req.url,e=>res.write('data: '+JSON.stringify(e)+'\n\n'));
     if(!phase.interrupt)res.end();
   }catch(e){errors.push(e.message);res.end('data: '+JSON.stringify({type:'error',error:{message:e.message}})+'\n\n');}
@@ -222,9 +226,11 @@ async function doTurn(threadId,model,options){
   if(phase.question)assert(phase.questionAnswered,'Native question callback was not invoked');
   const tokenEvent=notifications.slice(offset).filter(n=>n.method==='thread/tokenUsage/updated'&&n.params?.threadId===threadId).at(-1);
   const modelContextWindow=tokenEvent?.params?.tokenUsage?.modelContextWindow;
-  if(contextProbe&&!phase.interrupt){
+  // The deliberately cut-off tool stream has no usage packet. Its next
+  // completed turn must report the selected model's window again.
+  if(contextProbe&&!phase.interrupt&&(!phase.truncated||tokenEvent)){
     const info=model===official.slug?official:JSON.parse(fs.readFileSync(path.join(fixture,'data/cache/models-smr.json'),'utf8')).models.find(m=>m.slug===model);
-    const expected=Math.floor(info.context_window*(info.effective_context_window_percent??95)/100);
+    const expected=Math.floor((model===official.slug?631000:info.context_window)*(info.effective_context_window_percent??95)/100);
     assert.equal(modelContextWindow,expected,'Native token-usage window does not match the selected model: '+model);
   }
   return{model,status:done.params.turn.status,requests:phase.requests,modelContextWindow,media:phase.media||false,plan:phase.plan||false,steer:phase.steer||false,mcp:phase.mcp||false,question:phase.questionAnswered||false,truncated:phase.truncated||false,itemTypes:[...new Set(notifications.slice(offset).filter(n=>n.method==='item/completed').map(n=>n.params.item.type))]};
@@ -271,11 +277,11 @@ try{
     const key=JSON.stringify([peerBase+'/v1','GPT/gpt-6.1-Sol']);
     fs.writeFileSync(path.join(fixture,'data/cache/model-contexts.json'),JSON.stringify({version:1,entries:{[key]:{capacity:272000,source:'native-model-catalog',checkedAt:'legacy-fixture'}}}));
   }
+  fs.writeFileSync(path.join(home,'config.toml'),[...(contextProbe?['model_context_window = 631_000 # user setting']:[]),'model="gpt-6-astra"','approval_policy="never"','sandbox_mode="workspace-write"','web_search="disabled"','[features]','code_mode_host=true','[analytics]','enabled=false','[model_providers.smr]','name="Legacy test"',
+    ...(extended?['[mcp_servers.fixture_echo]','command='+JSON.stringify(process.execPath),'args=['+JSON.stringify(path.join(root,'tests/fixtures/mcp-echo.mjs'))+']']:[]),''].join('\n'));
   await processRun(process.execPath,[path.join(root,'src/shim.mjs'),'--prepare'],env);
   const router=spawn(process.execPath,[path.join(root,'src/shim.mjs')],{env,windowsHide:true,stdio:'ignore'});children.push(router);
   for(let n=0;n<100;n++){try{if((await fetch(routerBase+'/healthz')).ok)break;}catch{}await delay(30);}
-  fs.writeFileSync(path.join(home,'config.toml'),['model="gpt-6-astra"','approval_policy="never"','sandbox_mode="workspace-write"','web_search="disabled"','[features]','code_mode_host=true','[analytics]','enabled=false','[model_providers.smr]','name="Legacy test"',
-    ...(extended?['[mcp_servers.fixture_echo]','command='+JSON.stringify(process.execPath),'args=['+JSON.stringify(path.join(root,'tests/fixtures/mcp-echo.mjs'))+']']:[]),''].join('\n'));
   await applyEntry('api');await startClient();
   const selected=process.argv.slice(2);
   for(const model of models.filter(m=>!selected.length||selected.some(v=>m.includes(v)))){

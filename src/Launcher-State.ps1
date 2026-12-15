@@ -284,7 +284,15 @@ function Restore-LauncherConfig([string]$packageDir, [string]$configPath) {
         $damaged = $body -and $body -notmatch '(?m)^[^\r\n#]*=|^[ \t]*\['
         if ($current -ceq $state.applied -or $damaged) { $restored = [string]$state.original } else {
             $restored = $current
-            foreach ($key in $script:LauncherRootKeys) { $restored = Restore-LauncherRootLine $restored $key (Get-RootLine $state.original $key) $state.original }
+            foreach ($key in $script:LauncherRootKeys) {
+                if ($key -in @('model_context_window','model_auto_compact_token_limit')) {
+                    # Official mode never owns these settings. API modes remove
+                    # them, so a line present at exit was added by the user.
+                    if ($state.entryMode -eq 'official' -or ($current.Contains($key) -and (Get-RootLine $current $key))) { continue }
+                    if (-not $state.original.Contains($key)) { continue }
+                }
+                $restored = Restore-LauncherRootLine $restored $key (Get-RootLine $state.original $key) $state.original
+            }
             foreach ($table in $script:LauncherTables) { $restored = Restore-LauncherTable $restored $table $state.original }
             $restored = $restored.TrimEnd() + [regex]::Match($state.original, '[\r\n\t ]*\z').Value
         }

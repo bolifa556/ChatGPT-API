@@ -18,6 +18,7 @@ foreach ($scenario in @('normal', 'native-crash', 'adapter-crash', 'launcher-cra
     New-Item -ItemType HardLink -Path (Join-Path $fixture 'runtime\node.exe') -Target $node | Out-Null
     $config = Join-Path $fixture 'home\config.toml'
     $baseline = "model = `"original`"`r`ncli_auth_credentials_store = `"file`"`r`n[app]`r`nlocaleOverride = `"zh-CN`"`r`n"
+    $baseline = "model_context_window = 631_000 # user window`r`nmodel_auto_compact_token_limit = 492000`r`n" + $baseline
     Write-Utf8File $config $baseline
     Write-Utf8File (Join-Path $fixture 'data\cache\models-smr.json') '{"models":[{"slug":"Fixture/model"}]}'
     $mockClient = @'

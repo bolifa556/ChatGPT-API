@@ -114,6 +114,14 @@ try {
   assert.equal(globalThis[key].installed, 1);
   const sharedComposer = new Function('props', 'host', 'otherBlock', scopeNativeQuota(sharedSubmitSource, key).text);
   const usageReasons = 'reserve-limit,usage-limit';
+  const directGate = scopeNativeQuota(source.replace('(0,tk.is)', 'tk.is'), key);
+  assert.equal(directGate.quotaCount, 1);
+  const gate = new Function(directGate.text.replace('export const __rspack_esm_ids=[];export const __webpack_modules__=', 'return '))().gate;
+  for (const [host, model, expected] of [['local','Gateway/model',false],['local','official',true],['remote','Gateway/model',true]]) {
+    const out = {};
+    gate(out, {}, {host, model, blocked:true, limits:{blocked:true}});
+    assert.equal(out.result.sendBlocked,expected);
+  }
   for (const [host, model, remaining] of [
     ['local', 'Gateway/model', ''], ['local', 'official', usageReasons],
     ['remote', 'Gateway/model', usageReasons], ['local', 'unknown', usageReasons], ['local', null, usageReasons],
@@ -136,6 +144,13 @@ try {
   assert.equal(adaptedFast.fastCount, 1);
   const speed = new Function('host', 'i', adaptedFast.text);
   const access = { fast: true, ultrafast: true }, restricted = { fast: true, ultrafast: false };
+  const memoized = 'let enabled=auth?.authMethod==="amazonBedrock",method=auth?.authMethod??null;let query={authMethod:method,hostId:host};let{data:d,isPending:p}=response,loading=p;let value=enabled&&!loading&&null!=d?decoder.W(d):null;return{serviceTierAccess:value,isLoading:loading,retry:null}';
+  const tier = scopeNativeQuota(memoized,key);
+  assert.equal(tier.fastCount,1);
+  const readTier = new Function('host','auth','response','decoder',tier.text);
+  assert.deepEqual(readTier('local',null,{},{}).serviceTierAccess,access);
+  assert.equal(readTier('remote',null,{},{}).serviceTierAccess,null);
+  assert.equal(readTier('local',{authMethod:'amazonBedrock'},{data:restricted},{W:x=>x}).serviceTierAccess,restricted);
   assert.deepEqual(speed('local', { tn: () => null, W6: () => restricted }).serviceTierAccess, access);
   assert.deepEqual(speed('local', { tn: () => ({ authMethod: 'chatgpt' }), W6: () => restricted }).serviceTierAccess, restricted);
   globalThis[key].gatewayOnly = true;
@@ -145,6 +160,9 @@ try {
   const wrapped = currentSubmitSource.replace('(0,i.read)(R.o,host)', '(0,i.read)((0,i.atom)(R.o,host))')
     .replace('[other,reason]', '[other,!1,reason]');
   const modern = scopeNativeQuota(wrapped, key);
+  const direct = scopeNativeQuota(wrapped.replace('(0,i.read)((0,i.atom)', 'i.read(i.atom'), key);
+  assert.equal(direct.submitCount,1);
+  assert.equal(direct.text,modern.text.replace('(0,i.read)((0,i.atom)', 'i.read(i.atom'));
   assert.equal(modern.submitCount, 1);
   const send = new Function('host', 'model', 'other', 'n', 'i', modern.text);
   for (const model of ['Gateway/model', 'official', null]) for (const host of ['local', 'remote']) {
@@ -196,6 +214,8 @@ try {
   assert.equal(adaptedContext.contextCount, 1);
   const current = scopeNativeQuota(contextSource.replace('store.tv', 'store.t'), key);
   assert.equal(current.contextCount, 1);
+  const directHooks = s => s.replaceAll('(0,hooks.i1)','hooks.i').replace('(0,store.tv)','store.t').replaceAll('hosts.qX','hosts.q');
+  assert.equal(scopeNativeQuota(directHooks(contextSource), key).text,directHooks(adaptedContext.text));
   assert.equal(current.text, adaptedContext.text.replace('store.tv', 'store.t'));
   assert.equal(scopeNativeQuota(contextSource.replace('store.tv', 'store.t').replace('?.model', '?.other'), key).contextCount, 0);
   const selected = new Function('hooks', 'scope', 'store', 'hosts', 'settings', adaptedContext.text)(
