@@ -633,6 +633,12 @@ async function handleHttp(req, res) {
   }
   const imageRoute = /^\/(?:v1\/)?images\/(generations|edits)$/.exec(url.pathname);
   if (imageRoute) {
+    // A stale stdio tool must never fall through to an official image route.
+    const imageTool = req.headers['x-chatgpt-api-image-tool'] === '1';
+    delete req.headers['x-chatgpt-api-image-tool'];
+    if (imageTool && (!gatewayEnabled || !sources.settings.customImageTool || imageRoute[1] !== 'generations')) {
+      return json(res, 403, { error: { code: 'custom_image_tool_disabled', message: 'Custom image tool is not enabled.' } });
+    }
     const body = incoming.decoded;
     incoming = null;
     if (req.method !== 'POST') throw Object.assign(new Error('Images endpoints require POST.'), { status: 405, code: 'invalid_image_request' });
@@ -640,8 +646,9 @@ async function handleHttp(req, res) {
     const nativeImageUrls = new Set();
     res.on('close', () => { if (!res.writableEnded) controller.abort(); });
     try {
-      const imageLogin = hasOfficialAuth(req.headers);
+      const imageLogin = !imageTool && hasOfficialAuth(req.headers);
       return await forwardImages({ req,res,url,body,operation: imageRoute[1],env: imageSettings(),
+        imageTool,
         hasLogin: imageLogin, allowGateway: gatewayEnabled,
         routing: !gatewayEnabled ? 'official' : mode === 'gateway' || !imageLogin ? 'custom' : sources.settings.imageRouting,
         getModels: async () => catalog.gatewayModels.map(model => {

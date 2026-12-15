@@ -15,7 +15,7 @@
 <button id="model-source-filter" class="choice-trigger toolbar-choice" aria-label="按来源筛选">所有来源</button>
 <div class="image-routing-field">
 <div class="help-anchor"><button id="image-routing-help" class="help-label" type="button" aria-describedby="image-routing-tooltip">生图模型来源<svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="10" cy="10" r="7.2"/><path d="M10 9v5"/><circle cx="10" cy="6.4" r=".7" fill="currentColor" stroke="none"/></svg></button>
-<div id="image-routing-tooltip" class="help-tooltip" role="tooltip"><p><strong>官方生图设置</strong>使用已登录订阅账号的生图服务，原样转发官方请求，不使用下方的模型和强度设置。</p><p><strong>自定义生图设置</strong>使用下方勾选的默认生图模型，并应用该模型的思考与画质设置。</p><p class="help-detail">纯 API 入口或未登录时，始终使用自定义生图。这里只决定生图请求的去向，不改变聊天模型。</p></div></div>
+<div id="image-routing-tooltip" class="help-tooltip" role="tooltip"><p><strong>官方生图设置</strong>使用已登录订阅账号的生图服务，原样转发官方请求，不使用下方的模型和强度设置。</p><p><strong>自定义生图设置</strong>使用下方勾选的默认生图模型，并应用该模型的思考与画质设置。</p><p><strong>自定义 + 生图工具</strong>当客户端缺少生图工具时，可额外启用本地 MCP 文生图工具。重启后在混合或纯 API 入口生效，调用会将图片描述发给自定义 API，可能产生费用。</p><p class="help-detail">纯 API 入口或未登录时，始终使用自定义生图。这里只决定生图请求的去向，不改变聊天模型。</p></div></div>
 <button id="image-routing" class="choice-trigger toolbar-choice" aria-label="生图模型来源">自定义生图设置</button>
 </div><span id="filtered-count" class="muted"></span>
 </div>

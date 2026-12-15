@@ -74,6 +74,7 @@ try {
     }
     $installed = Copy-ReleasePayload $release $destination
     Assert ($installed -eq $destination) 'Installer used the extraction directory as its destination.'
+    Assert (Test-Path -LiteralPath (Join-Path $installed 'src\image-tool.mjs')) 'Missing custom image tool.'
     . (Join-Path $installed 'src\Common.ps1')
     . (Join-Path $installed 'src\Package-Paths.ps1')
     . (Join-Path $installed 'src\Launcher-State.ps1')

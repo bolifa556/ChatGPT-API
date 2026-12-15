@@ -10,7 +10,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { prepareWithRecovery, updateEnv, restoreRootLine } from '../src/gateway-recovery.mjs';
 import { requestSettings, showError } from './settings.mjs';
-import { syncLegacySettings, userApiSettings, initializeDeferredSettings, requireApiConfiguration, atomicPrivate, normalizeBaseUrl } from '../src/settings.mjs';
+import { syncLegacySettings, userApiSettings, initializeDeferredSettings, requireApiConfiguration, atomicPrivate, normalizeBaseUrl, imageToolConfig } from '../src/settings.mjs';
 import { getRoot, setRoot, getTable, setTable } from '../src/toml-edit.mjs';
 export { getRoot, setRoot, getTable, setTable } from '../src/toml-edit.mjs';
 import { repairThreadProviders, restoreThreadProviders } from '../src/repair-thread-providers.mjs';
@@ -181,13 +181,19 @@ export function applyConfig(ctx) {
   const imageHeader = signedIn ? '' : 'experimental_bearer_token = "chatgpt-api-local"\nhttp_headers = { "x-openai-actor-authorization" = "chatgpt-api-local" }\n';
   const body = `[${table}]\nname = "ChatGPT API Provider"\nbase_url = ${JSON.stringify(base)}\nwire_api = "responses"\nrequires_openai_auth = ${signedIn}\n${imageHeader}supports_websockets = ${signedIn}\n\n`;
   text = setTable(setTable(text, table + '.auth', ''), table, body);
+  const tableNames = selectedProvider === 'openai' ? [] : [table, table + '.auth'];
+  const tool = imageToolConfig(ctx, settings.SHIM_PORT, original);
+  if (tool) {
+    text = setTable(text, tool.name, tool.body);
+    tableNames.push(tool.name);
+  }
   const values = { openai_base_url: base, model_provider: selectedProvider, model_catalog_json: path.join(ctx.data, 'cache/models-gateway.json'), model: selected, model_context_window: null, model_auto_compact_token_limit: null, forced_login_method: null };
   for (const [key, value] of Object.entries(values)) text = setRoot(text, key, value === null ? '' : key + ' = ' + JSON.stringify(value) + '\n');
   const file = statePath(ctx, 'config'), prior = readJson(file);
   if (prior && prior.configPath !== ctx.config) throw new Error('This installation is bound to another CODEX_HOME.');
   const saved = { configPath: ctx.config, configExisted: prior ? prior.configExisted !== false : configExisted, original: prior?.original ?? original,
     roots: { ...Object.fromEntries(rootKeys.map(key => [key, getRoot(original, key)])), ...prior?.roots },
-    tables: { ...Object.fromEntries((selectedProvider === 'openai' ? [] : [table, table + '.auth']).map(name => [name, getTable(original, name)])), ...prior?.tables } };
+    tables: { ...Object.fromEntries(tableNames.map(name => [name, getTable(original, name)])), ...prior?.tables } };
   atomicPrivate(file, { ...saved, active: true, owner: processIdentity(process.pid), sessionId: crypto.randomUUID(), applied: text }, { durable: true });
   atomicPrivate(ctx.config, text, { durable: true, temporaryPath: ctx.config + '.chatgpt-api.tmp' });
   return { models: ids.length, model: selected, provider: selectedProvider };

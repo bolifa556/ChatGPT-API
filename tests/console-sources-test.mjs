@@ -196,12 +196,14 @@ try {
   const defaultImage = { providerId: 'p_bbbbbbbb', modelId: 'qwen-image' };
   const strengthKey = overrideKey('p_bbbbbbbb', 'qwen-image');
   const chatStrengthKey = overrideKey('p_bbbbbbbb', models[1]);
-  state = await (await request('settings', { ...state.settings, defaultImageModel: defaultImage,
+  assert.equal(state.settings.customImageTool, false);
+  state = await (await request('settings', { ...state.settings, defaultImageModel: defaultImage, imageRouting: 'custom', customImageTool: true,
     imageStrengths: { [strengthKey]: { complexity: 'low', quality: 'low' } },
     strengthOverrides: { [chatStrengthKey]: { reasoning: ['low', 'high'] } },
     fastModels: { [overrideKey('p_bbbbbbbb', models[0])]: true } })).json();
   assert.deepEqual(readSettings(fixture).imageStrengths[strengthKey], { complexity: 'low', quality: 'low' });
   assert.deepEqual(state.settings.defaultImageModel, defaultImage);
+  assert.equal(readSettings(fixture).customImageTool, true);
   assert.equal(state.automaticImageModels[0], 'qwen-image', 'Manual selection must preserve the automatic fallback independently');
   assert.equal(state.settings.preferredProviderId, preferredBeforeImage);
   assert.equal(readSettings(fixture).providers[0].apiKey, keys.a); assert.equal(readSettings(fixture).providers[1].apiKey, keys.b);
@@ -223,13 +225,21 @@ try {
     body: JSON.stringify({ ...(model ? { model } : {}), prompt: 'Unchanged fixture image prompt' }),
   });
   assert.equal((await imageRequest()).status, 200); assert.equal(records.at(-1).source, 'b'); assert.equal(records.at(-1).body.model, 'qwen-image');
+  const toolRequest = await fetch('http://127.0.0.1:' + port + '/v1/images/generations', {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-chatgpt-api-image-tool': '1' },
+    body: JSON.stringify({ prompt: 'one image', n: 1 }),
+  });
+  assert.equal(toolRequest.status, 200); await toolRequest.text();
+  assert.equal(records.at(-1).source, 'b');
+  assert.deepEqual(records.at(-1).body, { model: 'qwen-image', prompt: 'one image', n: 1, quality: 'low', complexity: 'low' });
   assert.equal((await imageRequest('gpt-image-2', true)).status, 200); assert.equal(records.at(-1).source, 'b');
   assert.equal(records.at(-1).body.complexity, 'low'); assert.equal(records.at(-1).body.quality, 'low');
   assert.equal((await imageRequest('qwen-image')).status, 200); assert.equal(records.at(-1).source, 'a');
   assert.equal(records.at(-1).body.complexity, 'high', 'Other source must not inherit the same-name model selection');
   assert.equal(records.at(-1).body.prompt, 'Unchanged fixture image prompt');
   await wsTurn(models[0]); assert.equal(records.at(-1).source, 'a');
-  state = await (await request('settings', { ...state.settings, defaultImageModel: null })).json();
+  state = await (await request('settings', { ...state.settings, defaultImageModel: null, imageRouting: 'official' })).json();
+  assert.equal(state.settings.customImageTool, false);
   assert.equal(state.settings.defaultImageModel, null);
   assert.equal((await request('settings', { ...state.settings, defaultImageModel: { providerId: 'p_missing', modelId: 'qwen-image' } })).status, 400);
   await fetch('http://127.0.0.1:' + port + '/readyz');
@@ -237,6 +247,7 @@ try {
   checks.push('An independent default image model persists across API sources, leaves chat/key preference unchanged, yields to explicit image IDs and clears back to automatic selection');
   checks.push('Console authentication, origin checks, key redaction, blank-key preservation and concurrent edit protection');
   const page = await (await fetch(consoleUrl)).text(); assert(page.includes('API 来源')); assert(!page.includes(keys.a));
+  assert(page.includes('自定义 + 生图工具'));
   const script = await fetch(new URL('/console.js', consoleUrl)); assert(script.ok); assert(script.headers.get('content-security-policy').includes("frame-ancestors 'none'"));
   sourceBDown = true; await request('refresh', {});
   state = await (await request('state')).json(); assert(state.sources.find(source => source.id === 'p_bbbbbbbb').cached); assert.equal(state.models.length, 6);

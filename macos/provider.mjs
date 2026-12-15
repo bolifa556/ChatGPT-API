@@ -14,7 +14,7 @@ import { repairThreadProviders, restoreThreadProviders } from '../src/repair-thr
 import { overlayDesktopState, recoverCurrentDesktopState, restoreDesktopState } from '../src/desktop-state.mjs';
 import { registerRecovery, recordRecoveryClient, unregisterRecovery, recoverPending } from '../src/recovery.mjs';
 import { prepareWithRecovery, updateEnv, restoreRootLine } from '../src/gateway-recovery.mjs';
-import { syncLegacySettings, userApiSettings, initializeDeferredSettings, requireApiConfiguration, atomicPrivate, normalizeBaseUrl } from '../src/settings.mjs';
+import { syncLegacySettings, userApiSettings, initializeDeferredSettings, requireApiConfiguration, atomicPrivate, normalizeBaseUrl, imageToolConfig } from '../src/settings.mjs';
 import { getRoot, setRoot, getTable, setTable } from '../src/toml-edit.mjs';
 export { getRoot, setRoot, getTable, setTable } from '../src/toml-edit.mjs';
 export { requireClosedClient } from './platform.mjs';
@@ -234,6 +234,11 @@ export function applyConfig(ctx, selection = { entryMode: 'apionly', mode: 'gate
     const name = officialOnly && id === selectedProvider ? 'OpenAI' : 'ChatGPT API compatibility';
     const body = `[${table}]\nname = ${JSON.stringify(name)}\nbase_url = ${JSON.stringify(base)}\nwire_api = "responses"\nrequires_openai_auth = ${signedIn}\n${imageHeader}supports_websockets = ${signedIn}\n\n`;
     text = setTable(setTable(text, table + '.auth', ''), table, body);
+  }
+  const tool = !officialOnly && imageToolConfig(ctx, settings.SHIM_PORT, original);
+  if (tool) {
+    text = setTable(text, tool.name, tool.body);
+    tableNames.push(tool.name);
   }
   // All entries share a runtime binding; routing still follows the entry/model.
   const values = { openai_base_url: base, model_provider: selectedProvider,

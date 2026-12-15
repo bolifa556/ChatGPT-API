@@ -183,7 +183,7 @@ async function nativeImageResponse(data, dispatcher, signal) {
 // Image calls are independent of the conversational model menu and adapters.
 // Fallback is allowed only after a definitive rejection, never after accepted
 // output, an ambiguous network failure, or a content-policy rejection.
-export async function forwardImages({ req,res,url,body,operation,env,hasLogin,allowGateway = true,routing = hasLogin ? 'official' : 'custom',getModels,headersFor,targetUrl,officialDispatcher,gatewayDispatcher,imageDispatcher,imageDispatcherFor,decodeBody,resolveFile,resolveGateway,signal,log }) {
+export async function forwardImages({ req,res,url,body,operation,env,hasLogin,allowGateway = true,routing = hasLogin ? 'official' : 'custom',imageTool = false,getModels,headersFor,targetUrl,officialDispatcher,gatewayDispatcher,imageDispatcher,imageDispatcherFor,decodeBody,resolveFile,resolveGateway,signal,log }) {
   let original; try { original = JSON.parse(body.toString('utf8')); } catch { throw fail('Images requests must contain JSON.', 'invalid_image_request'); }
   if (!original || Array.isArray(original) || typeof original !== 'object') throw fail('Invalid Images request.', 'invalid_image_request');
   // The current native image tool has no model argument and always supplies
@@ -233,7 +233,11 @@ export async function forwardImages({ req,res,url,body,operation,env,hasLogin,al
     res.writeHead(result.status, responseHeaders(result.headers)); res.end(result.raw); return;
   }
   const models = await getModels();
-  const candidates = imageCandidates(models, env, operation, original.model, { nativeDefault });
+  // The tool has no model parameter. Match the console's automatic selection
+  // without sending fabricated native turn metadata or trying another source.
+  const candidates = imageTool
+    ? imageCandidates(models, env, operation, 'gpt-image-2', { nativeDefault: true }).slice(0, 1)
+    : imageCandidates(models, env, operation, original.model, { nativeDefault });
   if (!candidates.length) throw fail('This custom API provides no model for image ' + (operation === 'edits' ? 'editing' : 'generation') + '. Add an image model to the API; IMAGE_MODEL / IMAGE_EDIT_MODEL can select an alias.', 'no_gateway_image_model');
   let last;
   for (const model of candidates) {

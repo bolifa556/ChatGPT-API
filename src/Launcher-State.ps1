@@ -286,6 +286,12 @@ function Restore-LauncherConfig([string]$packageDir, [string]$configPath) {
             $restored = $current
             foreach ($key in $script:LauncherRootKeys) { $restored = Restore-LauncherRootLine $restored $key (Get-RootLine $state.original $key) $state.original }
             foreach ($table in $script:LauncherTables) { $restored = Restore-LauncherTable $restored $table $state.original }
+            $toolTable = 'mcp_servers.chatgpt_api_images'
+            $tool = Get-TableText $state.applied $toolTable
+            if ($tool -and -not (Get-TableText $state.original $toolTable) -and
+                ([string](Get-TableText $current $toolTable)).TrimEnd() -ceq $tool.TrimEnd()) {
+                $restored = Set-TableText $restored $toolTable $null
+            }
             $restored = $restored.TrimEnd() + [regex]::Match($state.original, '[\r\n\t ]*\z').Value
         }
         if ($state.PSObject.Properties['originalExisted'] -and -not $state.originalExisted -and $restored.Length -eq 0) { if (Test-Path -LiteralPath $configPath) { Remove-Item -LiteralPath $configPath } }
@@ -335,6 +341,23 @@ function Apply-LauncherConfig([string]$packageDir, [string]$configPath, [string]
     # by the launch helper and restored when the native client exits.
     $provider = 'chatgpt_api_launcher'
     $content = Set-LauncherMixedProvider $content $shimBase $packageDir $signedIn $provider ($entryMode -eq 'official')
+    # Leave an existing server (including quoted/dotted TOML keys) to its owner.
+    $settingsFile = Join-Path $packageDir 'data\providers.json'
+    if ($entryMode -ne 'official' -and $original -notmatch '\bchatgpt_api_images\b|\bmcp_servers["'']?\s*=' -and (Test-Path -LiteralPath $settingsFile)) {
+        # Windows PowerShell can reject case-distinct model keys accepted by
+        # the router. If the opt-in cannot be read, leave the tool disabled.
+        try { $settings = Read-LauncherText $settingsFile | ConvertFrom-Json -ErrorAction Stop }
+        catch { $settings = $null }
+        if ($settings -and $settings.customImageTool -is [bool] -and $settings.customImageTool -and $settings.imageRouting -ceq 'custom') {
+            $name = 'mcp_servers.chatgpt_api_images'
+            $nodePath = Join-Path $packageDir 'runtime\node.exe'
+            $scriptPath = Join-Path $packageDir 'src\image-tool.mjs'
+            $imageDir = Join-Path (Split-Path -Parent $configPath) 'generated_images\chatgpt-api'
+            $arguments = @($scriptPath, ([string]([uri]$shimBase).Port), $imageDir) | ConvertTo-Json -Compress
+            $body = @(('[' + $name + ']'), ('command = ' + (Quote-TomlString $nodePath)), ('args = ' + $arguments), 'tool_timeout_sec = 900', '') -join [Environment]::NewLine
+            $content = Set-TableText $content $name $body
+        }
+    }
     if ($null -ne $modelIds) { $ids = $modelIds }
     elseif ($entryMode -eq 'official') {
         $catalog = (Read-LauncherText (Get-LauncherDataPath $packageDir 'catalog-state.json')) | ConvertFrom-Json
