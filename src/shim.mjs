@@ -224,6 +224,13 @@ function writeDesktopCatalog() {
     // Only replace top-level fields. Keep the native instruction trees shared
     // until serialization instead of cloning them for every model.
     const model = { ...(native || template) };
+    // Codex checks image input before registering image_gen. A fallback
+    // template may describe an unrelated model. Keep exact native matches.
+    const inputs = upstream?.input_modalities ?? upstream?.architecture?.input_modalities ?? upstream?.model_info?.input_modalities;
+    if (!native && Array.isArray(inputs) && inputs.includes('text')) {
+      model.input_modalities = ['text', 'image', 'audio'].filter(type => inputs.includes(type) &&
+        (type !== 'audio' || template.input_modalities?.includes(type)));
+    }
     const key = overrideKey(profile.id, originalId), record = contexts.entries[contextKey(profile.baseUrl, originalId)];
     applyContext(model, record, { override: sources.settings.contextOverrides[key], capacity: sources.settings.modelCapacities[key] });
     const strengths = modelStrengths(upstream, catalog.official, record?.strengths, sources.settings.strengthOverrides[key]);

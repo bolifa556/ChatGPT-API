@@ -239,6 +239,7 @@ export function applyConfig(ctx, selection = { entryMode: 'apionly', mode: 'gate
   const values = { openai_base_url: base, model_provider: selectedProvider,
     model_catalog_json: selection.entryMode === 'official' ? null : path.join(ctx.data, 'cache/models-smr.json'), model: selected || null };
   if (!signedIn) Object.assign(values, { forced_login_method: null });
+  if (selection.entryMode === 'apionly') values.cli_auth_credentials_store = 'ephemeral';
   if (!officialOnly) Object.assign(values, { model_context_window: null, model_auto_compact_token_limit: null });
   for (const [key, value] of Object.entries(values)) text = setRoot(text, key, value === null ? '' : key + ' = ' + JSON.stringify(value) + '\n');
   if (remembered?.model === selected && remembered?.effort) text = setRoot(text, 'model_reasoning_effort', 'model_reasoning_effort = ' + JSON.stringify(remembered.effort) + '\n');

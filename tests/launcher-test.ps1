@@ -213,12 +213,13 @@ Assert ((Get-RootString $apiOnlyApplied 'model') -in @('Example/model','Other/mo
 Assert ((Get-TableText $apiOnlyApplied 'model_providers.chatgpt_api_launcher').Contains('requires_openai_auth = false')) 'API-only borrowed the subscription identity.'
 Assert (-not (Get-TableText $apiOnlyApplied 'model_providers.chatgpt_api_launcher.auth')) 'API-only still creates a credential helper process.'
 Assert ((Get-TableText $apiOnlyApplied 'model_providers.chatgpt_api_launcher').Contains('experimental_bearer_token = "chatgpt-api-local"')) 'API-only lost native loopback authentication.'
-Assert ((Get-RootString $apiOnlyApplied 'cli_auth_credentials_store') -eq (Get-RootString $baseline 'cli_auth_credentials_store')) 'API-only changed persistent sign-in storage.'
+Assert ((Get-RootString $apiOnlyApplied 'cli_auth_credentials_store') -eq 'ephemeral') 'API-only exposed saved account metadata to native tools.'
 $helperSelection = Get-LauncherRouterSelection $fixture
 Assert ($helperSelection.mode -eq 'gateway' -and $helperSelection.entryMode -eq 'apionly') 'API-key helper did not retain the active API-only route.'
 Assert ((Read-LauncherState $fixture).lastApiModel -eq $mixedPreference) 'API-only overwrote the mixed entry model preference.'
 Write-Utf8File $config (Set-RootString $apiOnlyApplied 'model' 'Other/model')
 Restore-LauncherConfig $fixture $config
+Assert ((Get-RootString ([IO.File]::ReadAllText($config)) 'cli_auth_credentials_store') -eq (Get-RootString $baseline 'cli_auth_credentials_store')) 'API-only failed to restore sign-in storage.'
 Assert ((Read-LauncherState $fixture).lastApiOnlyModel -eq 'Other/model') 'API-only model preference was not retained.'
 Apply-LauncherConfig $fixture $config 'gateway' 'http://127.0.0.1:8102/v1' 'https://example.invalid/v1' 'apionly'
 Assert ((Get-RootString ([IO.File]::ReadAllText($config)) 'model') -eq 'Other/model') 'API-only did not restore its independent model preference.'

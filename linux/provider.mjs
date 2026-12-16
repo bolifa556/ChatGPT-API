@@ -181,7 +181,7 @@ export function applyConfig(ctx) {
   const imageHeader = signedIn ? '' : 'experimental_bearer_token = "chatgpt-api-local"\nhttp_headers = { "x-openai-actor-authorization" = "chatgpt-api-local" }\n';
   const body = `[${table}]\nname = "ChatGPT API Provider"\nbase_url = ${JSON.stringify(base)}\nwire_api = "responses"\nrequires_openai_auth = ${signedIn}\n${imageHeader}supports_websockets = ${signedIn}\n\n`;
   text = setTable(setTable(text, table + '.auth', ''), table, body);
-  const values = { openai_base_url: base, model_provider: selectedProvider, model_catalog_json: path.join(ctx.data, 'cache/models-gateway.json'), model: selected, model_context_window: null, model_auto_compact_token_limit: null, forced_login_method: null };
+  const values = { openai_base_url: base, model_provider: selectedProvider, model_catalog_json: path.join(ctx.data, 'cache/models-gateway.json'), model: selected, model_context_window: null, model_auto_compact_token_limit: null, forced_login_method: null, cli_auth_credentials_store: 'ephemeral' };
   for (const [key, value] of Object.entries(values)) text = setRoot(text, key, value === null ? '' : key + ' = ' + JSON.stringify(value) + '\n');
   const file = statePath(ctx, 'config'), prior = readJson(file);
   if (prior && prior.configPath !== ctx.config) throw new Error('This installation is bound to another CODEX_HOME.');

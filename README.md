@@ -9,7 +9,7 @@
 
 **原生界面与快捷键 · 官方 / 混合 / 纯 API 三模式 · 同一对话无缝切模型 · 完整保留生图与本地工具**
 
-[![Version](https://img.shields.io/badge/Release-v3.3.3-blue.svg)](https://github.com/bolifa556/ChatGPT-API/releases/tag/v3.3.3)
+[![Version](https://img.shields.io/badge/Release-v3.3.4-blue.svg)](https://github.com/bolifa556/ChatGPT-API/releases/tag/v3.3.4)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-brightgreen.svg)](#快速开始)
 [![Client Files](https://img.shields.io/badge/Client%20Files-Unmodified-success.svg)](#你的客户端照常保留)
 
@@ -72,10 +72,10 @@
 
 | 平台 | 下载地址 | 安装说明 |
 | :--- | :--- | :--- |
-| **Windows x64** | [ChatGPT-API-Launcher-3.3.3-win-x64.zip](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.3/ChatGPT-API-Launcher-3.3.3-win-x64.zip) | 解压后双击运行 `安装.cmd`，按提示选好目录即可完成安装。 |
-| **macOS (Apple Silicon)** | [ChatGPT-API-Provider-3.3.3-macos-arm64.dmg](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.3/ChatGPT-API-Provider-3.3.3-macos-arm64.dmg) | 打开 DMG，把需要的启动入口和控制台 App 拖进“应用程序”。首次打开若遇系统弹窗拦截，请按 [macOS 说明](docs/macos-dmg-readme.md) 放行。 |
-| **Linux x64** | [ChatGPT-API-Provider-3.3.3-linux-x64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.3/ChatGPT-API-Provider-3.3.3-linux-x64.tar.gz) | 解压后，在桌面用户权限下运行 `./install.sh`。（详见 [Linux 说明](docs/linux-readme.md)） |
-| **Linux ARM64** | [ChatGPT-API-Provider-3.3.3-linux-arm64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.3/ChatGPT-API-Provider-3.3.3-linux-arm64.tar.gz) | 解压后同样直接运行 `./install.sh` 即可。 |
+| **Windows x64** | [ChatGPT-API-Launcher-3.3.4-win-x64.zip](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.4/ChatGPT-API-Launcher-3.3.4-win-x64.zip) | 解压后双击运行 `安装.cmd`，按提示选好目录即可完成安装。 |
+| **macOS (Apple Silicon)** | [ChatGPT-API-Provider-3.3.4-macos-arm64.dmg](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.4/ChatGPT-API-Provider-3.3.4-macos-arm64.dmg) | 打开 DMG，把需要的启动入口和控制台 App 拖进“应用程序”。首次打开若遇系统弹窗拦截，请按 [macOS 说明](docs/macos-dmg-readme.md) 放行。 |
+| **Linux x64** | [ChatGPT-API-Provider-3.3.4-linux-x64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.4/ChatGPT-API-Provider-3.3.4-linux-x64.tar.gz) | 解压后，在桌面用户权限下运行 `./install.sh`。（详见 [Linux 说明](docs/linux-readme.md)） |
+| **Linux ARM64** | [ChatGPT-API-Provider-3.3.4-linux-arm64.tar.gz](https://github.com/bolifa556/ChatGPT-API/releases/download/v3.3.4/ChatGPT-API-Provider-3.3.4-linux-arm64.tar.gz) | 解压后同样直接运行 `./install.sh` 即可。 |
 
 ### 2. 填写自己的 API
 
@@ -105,7 +105,7 @@ Windows 和 macOS 安装好后会有三个不同的启动入口。**注意：每
 | :--- | :--- | :--- |
 | **`chatgpt-official`** | 只想用官方账号和官方模型，但希望顺畅查看、续聊以前用 API 聊过的对话 | 保持官方登录状态，只加载官方模型，无需配置 API。它是带了历史对话兼容层的“官方模式”，比直接裸开原版客户端多了一层对旧 API 记录的兼容。 |
 | **`chatgpt-api`** | 官方 Plus/Pro 订阅和自己的 API 掺着用 | 登录官方账号时，下拉菜单同时列出官方模型和 API 模型，同一对话随便切；未登录时则只走 API。<br>**亮点：官方额度刷爆后，可直接切自定义模型继续聊。** |
-| **`chatgpt-apionly`**<br>*(Linux 名为 `ChatGPT API`)* | 彻底脱离官方订阅，100% 纯用自己的 API | 不管客户端里有没有保存官方登录态，所有对话和生图请求全部走你配置的 API，模型列表里也只显示你自己的 API 模型。 |
+| **`chatgpt-apionly`**<br>*(Linux 名为 `ChatGPT API`)* | 彻底脱离官方订阅，100% 纯用自己的 API | 聊天和生图走你配置的 API，模型列表只显示自定义模型。这个入口不读取已保存的官方账号，原有登录信息照常保留。需要保存新登录时，请使用混合或官方入口。 |
 
 - **独立记忆模型选择**：Windows 和 macOS 下，两个 API 入口会分别记住你上一次选中的可用模型。
 - **无缝继承偏好**：客户端的界面语言、深浅色主题、项目文件夹分类等全部沿用你原来的设置。

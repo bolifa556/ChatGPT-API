@@ -20,6 +20,8 @@ const reportFile=path.join(root,'data/diagnostics',(process.env.NATIVE_SWITCH_RE
 const provider='chatgpt_api_launcher';
 const extended=process.env.EXTENDED_NATIVE==='true';
 const apiOnly=process.env.NATIVE_API_ONLY==='true';
+const imageProbe=apiOnly&&process.env.NATIVE_IMAGE_PROBE==='true';
+const catalogIds=imageProbe?[...models,'cp/gpt-image-2.5-flare']:models;
 const macConfig=process.env.NATIVE_MACOS_CONFIG==='true';
 const contextProbe=process.env.NATIVE_CONTEXT_PROBE==='true';
 const fastProbe=process.env.NATIVE_FAST_PROBE==='true';
@@ -40,6 +42,10 @@ if(contextProbe){official.slug='gpt-6.3-astra';official.context_window=272000;of
 // The production catalog is not changed or claimed to have audio capability.
 if(extended)official.input_modalities=[...new Set([...(official.input_modalities||[]),'audio'])];
 if(!apiOnly)fs.writeFileSync(path.join(home,'auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{access_token:'inert-native',account_id:'inert-account'}}));
+const savedLogin=JSON.stringify({auth_mode:'chatgpt',last_refresh:new Date().toISOString(),tokens:{
+  id_token:'e30.'+Buffer.from(JSON.stringify({'https://api.openai.com/auth':{chatgpt_plan_type:'free',chatgpt_account_id:'fixture'}})).toString('base64url')+'.inert',
+  access_token:'inert-native',refresh_token:'',account_id:'fixture'}});
+if(imageProbe)fs.writeFileSync(path.join(home,'auth.json'),savedLogin);
 fs.writeFileSync(path.join(home,'models_cache.json'),JSON.stringify({models:[official]}));
 const sockets=new Set(),children=[],records=[],cases=[],errors=[];
 let phase, serial=0, routerBase, client, notifications, pending, rpcId, lines;
@@ -77,6 +83,7 @@ function events(body, url, send) {
     const patch='*** Begin Patch\n*** Add File: '+phase.file.replaceAll('\\','/')+'\n+'+phase.marker+'\n*** End Patch';
     const cmd="Get-Content -LiteralPath '"+phase.file.replaceAll("'","''")+"'";
     let source=phase.write&&count===1?'text(await tools.apply_patch('+JSON.stringify(patch)+'));':'text(await tools.exec_command({cmd:'+JSON.stringify(cmd)+',shell:"powershell.exe",max_output_tokens:300}));';
+    if(phase.image&&count===1)source+='generatedImage(await tools.image_gen__imagegen({prompt:"fixture"}));';
     if(phase.media)source+='image('+JSON.stringify(pixel)+');audio('+JSON.stringify(audio)+');';
     if(phase.mcp)source+='const fixtureTool=ALL_TOOLS.find(t=>t.name.includes("fixture_echo"));if(!fixtureTool)throw Error("Local MCP tool missing");text(await tools[fixtureTool.name]('+JSON.stringify({value:phase.marker,n:19,enabled:false})+'));';
     const tool=names.find(isExec)||{name:'exec',type:'custom',namespace:'functions'};
@@ -126,8 +133,14 @@ function events(body, url, send) {
 const server=http.createServer(async(req,res)=>{
   try{
     // This fixture checks full history on every gateway tool round.
-    if(req.url.includes('/models')){res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url.startsWith('/backend-api')?{models:[official]}:{data:models.map(id=>({id,supports_websockets:false,...(contextProbe&&id==='Vendor/small'?{context_window:128000}:{})}))}));return;}
+    if(req.url.includes('/models')){res.setHeader('content-type','application/json');res.end(JSON.stringify(req.url.startsWith('/backend-api')?{models:[official]}:{data:catalogIds.map(id=>({id,supports_websockets:false,...(contextProbe&&id==='Vendor/small'?{context_window:128000}:{})}))}));return;}
     const body=await readRequestJson(req);
+    if(imageProbe&&req.url==='/v1/images/generations'){
+      assert(phase.image);assert.equal(body.model,'cp/gpt-image-2.5-flare');assert.equal(body.prompt,'fixture');
+      assert.equal(req.headers.authorization,'Bearer inert-gateway');
+      assert(!req.headers['chatgpt-account-id']);phase.images++;
+      res.setHeader('content-type','application/json');res.end(JSON.stringify({created:1,data:[{b64_json:png.toString('base64')}]}));return;
+    }
     res.writeHead(200,{'content-type':'text/event-stream'});
     if(req.url.endsWith('/chat/completions')){
       if (phase.truncated) {
@@ -216,11 +229,12 @@ async function doTurn(threadId,model,options){
     assert(messages.some(item=>item.text==='NATIVE_OK '+phase.marker&&item.phase==='final_answer'),'Native final reply was not classified as a final answer');
     if(model!==official.slug)assert(messages.some(item=>item.text==='NATIVE_WORKING '+phase.marker&&item.phase==='commentary'),'Native tool progress was not classified as commentary');
     assert(notifications.slice(offset).some(n=>n.method==='item/completed'&&n.params.item.type==='commandExecution'&&n.params.item.exitCode===0),'No successful native terminal execution');
-    if(phase.media){
+    if(phase.image)assert.equal(phase.images,1,'Expected one native image request');
+    if(phase.media||phase.image){
       const media=[];const visit=value=>{if(!value||typeof value!=='object')return;if(['input_image','image_url','input_audio'].includes(value.type))media.push(value);for(const child of Object.values(value))visit(child);};
       for(const record of records.slice(recordOffset))visit(record.body.input||record.body.messages);
       assert(media.some(p=>p.type==='input_image'||p.type==='image_url'),'Actual native image result disappeared');
-      assert(media.some(p=>p.type==='input_audio'),'Actual native audio result disappeared');
+      if(phase.media)assert(media.some(p=>p.type==='input_audio'),'Actual native audio result disappeared');
     }
   }
   if(phase.question)assert(phase.questionAnswered,'Native question callback was not invoked');
@@ -282,7 +296,7 @@ try{
   await processRun(process.execPath,[path.join(root,'src/shim.mjs'),'--prepare'],env);
   const router=spawn(process.execPath,[path.join(root,'src/shim.mjs')],{env,windowsHide:true,stdio:'ignore'});children.push(router);
   for(let n=0;n<100;n++){try{if((await fetch(routerBase+'/healthz')).ok)break;}catch{}await delay(30);}
-  await applyEntry('api');await startClient();
+  await applyEntry(apiOnly?'apionly':'api');await startClient();
   const selected=process.argv.slice(2);
   for(const model of models.filter(m=>!selected.length||selected.some(v=>m.includes(v)))){
     const row={model,steps:[]};cases.push(row);const marker='NATIVE_'+cases.length,file=path.join(cwd,'marker-'+cases.length+'.txt');
@@ -291,7 +305,7 @@ try{
         const started=await rpc('thread/start',{model,modelProvider:'chatgpt_api_launcher',cwd,approvalPolicy:'never',sandbox:'danger-full-access',runtimeWorkspaceRoots:[cwd]});
         const threadId=started.thread.id;
         assert.equal(started.modelProvider,'chatgpt_api_launcher');
-        row.steps.push(await doTurn(threadId,model,{marker,file,write:true}));
+        row.steps.push(await doTurn(threadId,model,{marker,file,write:true,image:imageProbe,images:0}));
         row.gatewayCompaction=await doCompact(threadId,marker);
         if(extended){
           row.steps.push(await doTurn(threadId,model,{marker,file,interrupt:true,steer:true}));
@@ -304,7 +318,8 @@ try{
         await stopClient();await startClient();
         assert.equal((await rpc('thread/resume',{threadId,excludeTurns:true})).modelProvider,'chatgpt_api_launcher');
         row.steps.push(await doTurn(threadId,model,{marker,file}));
-        assert(!fs.existsSync(path.join(home,'auth.json')),'API-only mode created official credentials');
+        if(imageProbe)assert.equal(fs.readFileSync(path.join(home,'auth.json'),'utf8'),savedLogin);
+        else assert(!fs.existsSync(path.join(home,'auth.json')),'API-only mode created official credentials');
         assert(!records.some(record=>record.url.startsWith('/backend-api')),'API-only mode requested an official service');
         row.noOfficialAuth=true;row.noOfficialRequests=true;row.sameThreadAfterResume=true;row.passed=true;
         console.log(JSON.stringify({model,passed:true,apiOnly:true,steps:row.steps.map(step=>({model:step.model,status:step.status,requests:step.requests}))}));

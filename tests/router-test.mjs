@@ -11,7 +11,7 @@ const testsDir=path.dirname(fileURLToPath(import.meta.url));
 const root=path.dirname(testsDir), fixture=path.join(root,'data','testing','router');
 for(const sub of ['assets','data/state','data/cache','home'])fs.mkdirSync(path.join(fixture,sub),{recursive:true});
 for(const file of ['model-template.json','reasoning-levels.json'])fs.copyFileSync(path.join(root,'assets',file),path.join(fixture,'assets',file));
-const officialModel={...JSON.parse(fs.readFileSync(path.join(root,'assets/model-template.json'),'utf8')).models[0],slug:'gpt-6-sol',priority:1};
+const officialModel={...JSON.parse(fs.readFileSync(path.join(root,'assets/model-template.json'),'utf8')).models[0],slug:'gpt-6-sol',priority:1,input_modalities:['text']};
 fs.writeFileSync(path.join(fixture,'home/models_cache.json'),JSON.stringify({models:[officialModel]}));
 fs.writeFileSync(path.join(fixture,'home/auth.json'),JSON.stringify({auth_mode:'chatgpt',tokens:{access_token:'mock-official',account_id:'mock-account'}}));
 const records=[], sockets=new Set(), servers=[], children=[], results=[];
@@ -41,7 +41,7 @@ function peer(name){
   }
   if(req.url.startsWith('/models')||req.url.startsWith('/v1/models')||req.url.startsWith('/backend-api/codex/models')){
    if(name==='gateway'&&!gatewayOnline){res.writeHead(503);res.end('{}');return}
-   res.setHeader('content-type','application/json');res.end(JSON.stringify(name==='official'?{models:[officialModel]}:{data:[{id:'GPT/gpt-6-sol'},{id:'Other/test-model',supported_reasoning_efforts:['low','standard','high']}]}));return;
+   res.setHeader('content-type','application/json');res.end(JSON.stringify(name==='official'?{models:[officialModel]}:{data:[{id:'GPT/gpt-6-sol',input_modalities:['text','image']},{id:'Other/test-model',input_modalities:['text','image','video'],supported_reasoning_efforts:['low','standard','high']}]}));return;
   }
   const body=await readRequestJson(req);
   records.push({name,transport:'http',body,headers:req.headers});
@@ -81,6 +81,9 @@ try{
  const prepared=JSON.parse(await run(['--prepare']));assert.equal(prepared.gateway.ready,true);assert.equal(prepared.official.ready,true);
  const menu=JSON.parse(fs.readFileSync(path.join(fixture,'data/cache/models-smr.json'),'utf8')).models;
  assert.deepEqual(menu.map(m=>m.slug),['gpt-6-sol','GPT/gpt-6-sol','Other/test-model']);
+ assert.deepEqual(menu[1].input_modalities,officialModel.input_modalities);
+ assert.deepEqual(menu[2].input_modalities,['text','image']);
+ assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fixture,'data/cache/gateway-sources.json'),'utf8')).sources[0].models[1].input_modalities,['text','image','video']);
  assert(menu[1].priority>menu[0].priority&&menu[2].priority>menu[1].priority);
  assert.deepEqual(menu[1].supported_reasoning_levels,officialModel.supported_reasoning_levels);assert(menu[1].supported_reasoning_levels.some(x=>x.effort==='ultra'));
  assert.deepEqual(menu[2].supported_reasoning_levels.map(item=>item.effort),['low','high']);

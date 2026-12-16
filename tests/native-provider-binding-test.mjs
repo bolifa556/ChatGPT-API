@@ -97,12 +97,7 @@ async function startClient() {
     const account = await rpc('account/read', { refreshToken: false });
     assert.equal(account.requiresOpenaiAuth, false);
     assert.equal(account.account, null);
-    // The native credential store is retained. An existing subscription can
-    // still have native usage metadata even though this provider has no account.
-    if (fs.existsSync(path.join(home, 'auth.json'))) {
-      const limits = await rpc('account/rateLimits/read');
-      assert.equal(limits.rateLimits.primary.usedPercent, 100);
-    } else await assert.rejects(rpc('account/rateLimits/read'), /account authentication required/);
+    await assert.rejects(rpc('account/rateLimits/read'), /account authentication required/);
   }
   menus.push({ provider: config.model_provider, capabilities, identity, models: menu.data.map(model => ({ model: model.model, serviceTiers: model.serviceTiers, hidden: model.hidden })) });
   console.log(JSON.stringify({ provider: config.model_provider, menu: menus.at(-1).models }));

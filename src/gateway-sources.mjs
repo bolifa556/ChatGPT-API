@@ -9,7 +9,7 @@ import { readSettings, settingsRevision, publicModelId, atomicPrivate, overrideK
 import { describeError, errorDetails } from './diagnostics.mjs';
 
 const TTL = 24 * 60 * 60 * 1000;
-const fields = ['id', 'type', 'capabilities', 'supported_endpoints', 'supported_parameters', 'output_modalities', 'architecture', 'supports_websockets', 'use_responses_lite',
+const fields = ['id', 'type', 'capabilities', 'supported_endpoints', 'supported_parameters', 'input_modalities', 'output_modalities', 'architecture', 'supports_websockets', 'use_responses_lite',
   'service_tiers', 'additional_speed_tiers', 'default_service_tier', 'default_reasoning_level', ...contextFields, ...strengthMetadataFields];
 const readJson = file => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 const fingerprint = profile => crypto.createHash('sha256').update(profile.baseUrl + '\n' + profile.apiKey).digest('hex');

@@ -330,9 +330,9 @@ function Apply-LauncherConfig([string]$packageDir, [string]$configPath, [string]
     $previous = Read-LauncherState $packageDir
     $content = Set-RootString $original 'openai_base_url' $shimBase
     if (-not $signedIn) {
-        # The provider's requires_openai_auth=false selects API authentication.
-        # Keep the user's credential store so explicit sign-ins remain persistent.
         $content = Set-RootLine $content 'forced_login_method' $null
+        # Native tool registration also reads cached account metadata, independently of the provider.
+        if ($entryMode -eq 'apionly') { $content = Set-RootString $content 'cli_auth_credentials_store' 'ephemeral' }
     }
     if ($entryMode -eq 'official') { $content = Set-RootLine $content 'model_catalog_json' $null }
     else { $content = Set-RootString $content 'model_catalog_json' (Get-LauncherDataPath $packageDir 'models-smr.json') }
