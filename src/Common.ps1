@@ -74,7 +74,9 @@ function Assert-LauncherApiConfigured([string]$packageDir) {
 
 function Normalize-BaseUrl([string]$value) {
     $url = $value.Trim().TrimEnd('/')
-    $url = [regex]::Replace($url, '(?i)/(?:models|responses(?:/compact)?|chat/completions|images/(?:generations|edits))$', '')
+    $url = [regex]::Replace($url, '(?i)/(?:models|responses(?:/compact)?|(?:chat/)?completions|images/(?:generations|edits))$', '')
+    if ($url -match '^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:/|$)') { $url = 'http://' + $url }
+    elseif ($url -match '^[\w.-]+\.[\w-]+(?::\d+)?(?:/|$)') { $url = 'https://' + $url }
     $uri = $null
     if (-not [System.Uri]::TryCreate($url, [System.UriKind]::Absolute, [ref]$uri) -or
         $uri.Scheme -notin @('http', 'https') -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {

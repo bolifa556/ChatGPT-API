@@ -11,11 +11,13 @@ function unsupported(message) { return Object.assign(new Error(message), { statu
 // Keep Responses as the default. These routes need fields their Responses
 // endpoints do not carry, but their standard Chat endpoints do support.
 export function usesChat(payload, metadata) {
-  const endpoints = metadata?.supported_endpoints;
+  const declared = metadata?.supported_endpoints;
+  const endpoints = typeof declared === 'string' ? [declared] : declared;
   if (Array.isArray(endpoints)) {
     const chat = endpoints.some(value => typeof value === 'string' && /(?:chat[\/_-]completions)(?:$|[/?])/i.test(value));
     const responses = endpoints.some(value => typeof value === 'string' && /(?:^|\/)responses(?:$|[/?])/i.test(value));
     if (chat !== responses) return chat;
+    if (responses) return metadata?._protocol === 'chat';
   }
   if (metadata?._protocol === 'chat') return true;
   return payload.model?.startsWith('词元计划/') ||
@@ -26,10 +28,11 @@ export function chatEndpointUnavailable(status, data, raw = '') {
   const error = data?.error || data || {}, code = String(error.code || error.type || '');
   if (error.param === 'model' || /model_not_found|unknown_model|auth|permission|quota|rate_limit/i.test(code)) return false;
   if (/^(?:unsupported_endpoint|endpoint_not_found|unsupported_api|not_implemented|method_not_allowed)$/.test(code)) return true;
-  if (status === 400) return false;
-  if (code && !['not_found', 'invalid_request_error', 'http_error', String(status)].includes(code)) return false;
   const message = typeof error.message === 'string' ? error.message : typeof data?.detail === 'string' ? data.detail
     : typeof data?.error === 'string' ? data.error : raw;
+  if (!error.param && /\bunsupported (?:endpoint|api)\s*:?\s*(?:\/v1)?\/?responses\b|\bresponses (?:endpoint|api) (?:is )?(?:not supported|unsupported|not implemented)\b/i.test(message)) return true;
+  if (status === 400) return false;
+  if (code && !['not_found', 'invalid_request_error', 'http_error', String(status)].includes(code)) return false;
   if (/\bmodel\b/i.test(message)) return false;
   if (status === 405 || status === 501) return true;
   return /^(?:404(?: page)?[ :.-]*)?not found[.!]?$/i.test(message.trim())

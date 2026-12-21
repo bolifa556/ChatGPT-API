@@ -12,7 +12,9 @@ export function readEnvFile(file) {
 }
 export function normalizeBaseUrl(value) {
   if (typeof value !== 'string' || /[\r\n\0]/.test(value)) throw new Error('请输入有效的 API 基础 URL。');
-  let text = value.trim().replace(/\/+$/, '').replace(/\/(?:models|responses(?:\/compact)?|chat\/completions|images\/(?:generations|edits))$/i, '');
+  let text = value.trim().replace(/\/+$/, '').replace(/\/(?:models|responses(?:\/compact)?|(?:chat\/)?completions|images\/(?:generations|edits))$/i, '');
+  if (/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(text)) text = 'http://' + text;
+  else if (/^[\w.-]+\.[\w-]+(?::\d+)?(?:\/|$)/.test(text)) text = 'https://' + text;
   let url; try { url = new URL(text); } catch { throw new Error('API 基础 URL 必须以 http:// 或 https:// 开头。'); }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error('API URL 不得包含账号密码、查询参数或片段。');
   // An explicit path belongs to the supplied API. Only a bare origin needs the

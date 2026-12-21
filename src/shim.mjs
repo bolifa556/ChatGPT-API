@@ -356,6 +356,24 @@ async function chatFallback(upstream, payload, gateway, url, incomingHeaders, si
 // Codex 0.177 sends the persistent task budget as developer messages and
 // uses 'disabled' on the wire. Some gateways accept only named reasoning levels.
 const rejectsDisabled = new Set();
+const rejectsSearchTypes = new Set();
+const hasSearchTypes = tool => (tool?.type === 'web_search' || tool?.type === 'web_search_preview') &&
+  Object.hasOwn(tool, 'search_content_types');
+function searchTypesRejected(payload, error) {
+  if (!payload.tools?.some?.(hasSearchTypes)) return false;
+  const text = typeof error === 'string' ? error : String(error?.message || '');
+  return (/^tools\[\d+\]\.search_content_types$/.test(error?.param) &&
+    /unknown_parameter|unsupported_parameter|unknown field/i.test(error.code + ' ' + text)) ||
+    /unknown field [\x60'"]search_content_types[\x60'"]/i.test(text);
+}
+function searchOptions(payload, key) {
+  if (!rejectsSearchTypes.has(key) || !payload.tools?.some?.(hasSearchTypes)) return payload;
+  return { ...payload, tools: payload.tools.map(tool => {
+    if (!hasSearchTypes(tool)) return tool;
+    const { search_content_types, ...rest } = tool;
+    return rest;
+  }) };
+}
 const nativeDisabled = payload => payload.reasoning?.effort === 'disabled' &&
   /(?:^|\/)gpt-6\.3-astra$/i.test(payload.model);
 function disabledRejected(payload, error) {
@@ -378,7 +396,8 @@ async function gatewayHttpRequest(resolved, gateway, url, incomingHeaders, signa
     }
     const adapted = prepareRequest(payload, 'gateway', url.pathname, gateway.metadata, false, gateway,
       { nativeTools: nativeLite, flattenConfiguration: standardOnly });
-    const body = incoming ? (await outgoingBody(incoming, adapted.payload, payload !== resolved || adapted.changed, false)).body : JSON.stringify(adapted.payload);
+    const wire = searchOptions(adapted.payload, key);
+    const body = incoming ? (await outgoingBody(incoming, wire, wire !== adapted.payload || payload !== resolved || adapted.changed, false)).body : JSON.stringify(wire);
     const headers = headersFor(incomingHeaders, 'gateway', gateway.profile);
     if (!incoming) headers['content-type'] = 'application/json';
     if (standardOnly) delete headers[NATIVE_RESPONSES_HEADER];
@@ -397,13 +416,23 @@ async function gatewayHttpRequest(resolved, gateway, url, incomingHeaders, signa
   const mayNegotiate = method === 'POST' && /\/(?:v1\/)?responses$/.test(url.pathname) && !sources.standardResponsesOnly.has(key);
   const nativeLite = mayNegotiate && liteHttpEligible(gateway, resolved, incomingHeaders);
   let result = await start(nativeLite), rejectedBody;
-  if (!result.adapted.chat && [400, 422].includes(result.upstream.statusCode) &&
+  const rejected = [400, 422].includes(result.upstream.statusCode);
+  const canAdaptSearch = rejected && method === 'POST' && !rejectsSearchTypes.has(key) &&
+    result.adapted.payload.tools?.some?.(hasSearchTypes);
+  if (canAdaptSearch || rejected && !result.adapted.chat &&
       (nativeDisabled(result.adapted.payload) || mayNegotiate && (nativeLite || isGptModel(gateway.model) &&
         Array.isArray(resolved.input) && resolved.input.some(item => item?.type === 'configuration_update')))) {
     rejectedBody = Buffer.from(await result.upstream.body.arrayBuffer());
     let error;
-    try { error = JSON.parse(decodeBody(rejectedBody, result.upstream.headers['content-encoding']).toString('utf8')).error; } catch {}
-    if (disabledRejected(result.adapted.payload, error)) {
+    try {
+      const data = JSON.parse(decodeBody(rejectedBody, result.upstream.headers['content-encoding']).toString('utf8'));
+      error = data.error || data;
+    } catch {}
+    if (canAdaptSearch && searchTypesRejected(result.adapted.payload, error)) {
+      rejectsSearchTypes.add(key);
+      result = await start(nativeLite);
+      rejectedBody = undefined;
+    } else if (disabledRejected(result.adapted.payload, error)) {
       rejectsDisabled.add(key);
       result = await start(nativeLite);
       rejectedBody = undefined;
@@ -1091,7 +1120,7 @@ if (process.argv.includes('--prepare')) {
         wire = await gatewayImageReferences(gatewayRequest(wire, gateway), requestHeaders(key), pending.controller.signal);
         const adapted = prepareRequest(wire, 'gateway', url.pathname, gateway.metadata, false, gateway, { nativeTools: true });
         if (adapted.chat) return false;
-        wire = negotiatedEffort(adapted.payload, key);
+        wire = searchOptions(negotiatedEffort(adapted.payload, key), key);
         const adapterEvents = adapted.adapter ? new NonGptEvents(adapted.adapter) : null;
         pending.controller.signal.throwIfAborted();
         const received = on(socket, 'message', { signal: pending.controller.signal, close: ['close'], highWaterMark: 8, lowWaterMark: 2 });
@@ -1106,6 +1135,12 @@ if (process.argv.includes('--prepare')) {
             const incoming = JSON.parse(data);
             if (!accepted && incoming.type === 'error') {
               const error = incoming.error || incoming;
+              if (pending.complete && (incoming.status == null || [400, 422].includes(Number(incoming.status))) &&
+                  searchTypesRejected(wire, error)) {
+                rejectsSearchTypes.add(key);
+                retryFull = replaceSocket = true;
+                break;
+              }
               if (pending.complete && disabledRejected(wire, error)) {
                 rejectsDisabled.add(key);
                 retryFull = replaceSocket = true;

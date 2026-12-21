@@ -17,11 +17,44 @@ const peer = http.createServer(async (req, res) => {
   const chunks = []; for await (const chunk of req) chunks.push(chunk);
   records.push({ url: req.url, host: req.headers.host, auth: req.headers.authorization, body: Buffer.concat(chunks).toString() });
   res.setHeader('content-type', 'application/json');
+  if (['/v1/models', '/proxy/models', '/custom/v2/models'].includes(req.url)) res.statusCode = 404;
+  if (req.url === '/denied/v1/models') res.statusCode = 401;
+  if (req.url === '/busy/models') res.statusCode = 429;
+  if (req.url === '/ui/models') return res.end('<!DOCTYPE html>');
   res.end(JSON.stringify(req.url.endsWith('/models') ? { data: [{ id: model }] } : { status: 'completed' }));
 });
 peer.listen(0, '127.0.0.1'); await once(peer, 'listening');
 const port = peer.address().port;
 try {
+  const origin = 'http://127.0.0.1:' + port;
+  for (const [input, expected] of [
+    ['', ''], ['/v1', ''], ['/chat/completions', ''], ['/v1/chat/completions/', ''],
+    ['/proxy/completions', '/proxy/v1'], ['/ui', '/ui/v1'],
+    ['/denied/v1', null], ['/busy', null], ['/custom/v2', null]
+  ]) {
+    const env = { BASE_URL: origin + input, API_KEY: key };
+    const pool = new GatewaySources(fixture, env);
+    const before = records.length;
+    try {
+      const { ready } = await pool.discover();
+      assert.equal(ready, expected !== null, input);
+      if (!ready) {
+        assert.deepEqual(records.slice(before).map(r => r.url), [input + '/models']);
+        continue;
+      }
+      assert.equal(pool.target(model).base, origin + expected);
+      assert(records.length - before <= 2);
+      const cached = new GatewaySources(fixture, env);
+      try {
+        const after = records.length;
+        cached.loadCached();
+        assert.equal(cached.target(model).base, origin + expected);
+        await cached.discover();
+        assert.deepEqual(records.slice(after).map(r => r.url), [expected + '/models']);
+      } finally { await cached.close(); }
+    } finally { await pool.close(); }
+  }
+  assert(records.every(r => r.url.endsWith('/models') && !r.body));
   for (const [value, expected] of cases) {
     assert.equal(normalizeGatewayTransport(value), expected, JSON.stringify(value));
     // For SSH, the original loopback endpoint has no server. The connection

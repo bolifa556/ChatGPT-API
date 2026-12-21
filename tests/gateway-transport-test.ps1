@@ -7,6 +7,10 @@ $root = Split-Path -Parent $PSScriptRoot
 if (-not $RouterSource) { $RouterSource = Join-Path $root 'src\Router-Control.ps1' }
 . $RouterSource
 function Assert($condition, [string]$message) { if (-not $condition) { throw $message } }
+foreach ($inputUrl in @('api.example.com','https://api.example.com/v1','api.example.com/completions','api.example.com/v1/chat/completions/')) {
+    Assert ((Normalize-BaseUrl $inputUrl) -eq 'https://api.example.com/v1') $inputUrl
+}
+Assert ((Normalize-BaseUrl 'localhost:9000/custom/v2/responses') -eq 'http://localhost:9000/custom/v2') 'Local URL'
 $fixture = Join-Path $root 'data\testing\gateway-transport-launcher'
 [void][IO.Directory]::CreateDirectory((Join-Path $fixture 'data\state'))
 $envFile = Get-LauncherDataPath $fixture '.env'

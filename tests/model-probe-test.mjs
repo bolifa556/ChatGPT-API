@@ -17,7 +17,10 @@ fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ version: '3.2
 const ids = ['Vendor/new', 'Vendor/chat-only', 'Vendor/legacy', 'Vendor/known-effort', 'Vendor/with-known',
   'Vendor/ignored-effort', 'Vendor/schema-only', 'Vendor/alias-case', 'Vendor/structured-error', 'Vendor/stream-error',
   'Vendor/metadata-thinking', 'Vendor/metadata-efforts', 'Vendor/manual-only', 'GPT/gpt-6.1-sol', 'Vendor/flux-dev'];
+const special = ['词元计划/decision','词元计划/smart/default','词元计划/smart/reasoning','词元计划/unlimited-ocr'];
+ids.push(...special);
 const counts = new Map();
+let holdProbe;
 let allowCapacity = false, detailRequests = 0, catalogs = 0, active = 0, peak = 0, interrupted;
 const server = http.createServer(async (req, res) => {
   res.setHeader('content-type', 'application/json');
@@ -53,11 +56,24 @@ const server = http.createServer(async (req, res) => {
   const effort = body.reasoning?.effort || body.reasoning_effort;
   assert(['low','medium','high','xhigh','max','invalid_probe'].includes(effort));
   counts.set(id, (counts.get(id) || 0) + 1);
+  if (id === 'Vendor/slow') await holdProbe;
   active++; peak = Math.max(peak, active);
   res.once('close', () => { active--; });
   await new Promise(resolve => setTimeout(resolve, 15));
   if (id === 'Vendor/interrupted') { interrupted?.(); return; }
   const reject = (status, error) => { res.writeHead(status); res.end(JSON.stringify({ error })); };
+  if (id === 'Vendor/limited' && counts.get(id) === 1) {
+    res.setHeader('Retry-After', '120');
+    return reject(429, { message: 'rate limit' });
+  }
+  if (id === 'Vendor/rpm') {
+    res.setHeader('x-ratelimit-limit-requests', '3000');
+    if (counts.get(id) === 3) {
+      res.setHeader('Retry-After', '0.3');
+      return reject(429, { message: 'rate limit' });
+    }
+    if (counts.get(id) === 4) assert.equal(effort, 'high');
+  }
   if (id === 'Vendor/chat-only' && req.url.endsWith('/responses')) return reject(404, { message: 'Cannot POST /v1/responses' });
   if (id === 'Vendor/ignored-effort' || (id !== 'Vendor/schema-only' &&
       (id === 'Vendor/alias-case' ? ['low','high','xhigh'] : ['low','high','max']).includes(effort))) {
@@ -113,6 +129,11 @@ try {
   }
   await pool.discover();
   await probeModels(pool);
+  const reloaded = new GatewaySources(root, env);
+  reloaded.loadCached();
+  assert.equal(reloaded.target('Vendor/chat-only').metadata._protocol, 'chat');
+  assert.equal(reloaded.target('Vendor/new').metadata._protocol, undefined);
+  await reloaded.close();
   let records = JSON.parse(fs.readFileSync(file)).entries;
   const record = id => records[contextKey(base, id)];
   for (const id of ['Vendor/new', 'Vendor/chat-only', 'Vendor/legacy', 'Vendor/structured-error', 'Vendor/stream-error']) {
@@ -133,7 +154,7 @@ try {
   assert.equal(record('Vendor/new').capacity, 1000000);
   assert.equal(record('Vendor/legacy').capacity, 262000);
   assert.equal(readSettings(root).contextOverrides[overrideKey('default', 'Vendor/legacy')], 500000, 'A missing capacity cannot reset a manual window');
-  assert(peak > 1 && peak <= 4);
+  assert.equal(peak, 2);
   assert.equal(record('Vendor/known-effort').capacity, 262000);
   assert.equal(detailRequests, 0);
   const before = [...counts], lookups = detailRequests;
@@ -144,6 +165,25 @@ try {
   await pool.discover(); await probeModels(pool);
   for (const [id, count] of before) assert.equal(counts.get(id), count);
   assert.equal(counts.get('Vendor/added'), 5);
+  ids.push('Vendor/limited');
+  await pool.discover(); await probeModels(pool);
+  records = JSON.parse(fs.readFileSync(file)).entries;
+  assert.equal(record('Vendor/limited').strengths.reasoning.reason, 'limited');
+  assert.equal(record('Vendor/ignored-effort').strengths.reasoning.reason, 'ignored');
+  await probeModels(pool);
+  assert.equal(counts.get('Vendor/limited'), 1);
+  await probeModels(pool, { manual: true });
+  records = JSON.parse(fs.readFileSync(file)).entries;
+  assert.deepEqual(record('Vendor/limited').strengths.reasoning.levels, ['low','high','max']);
+  assert.equal(counts.get('Vendor/limited'), 6);
+  assert.equal(counts.get('Vendor/ignored-effort'), 6);
+  ids.push('Vendor/rpm');
+  const start = Date.now();
+  await pool.discover(); await probeModels(pool);
+  assert(Date.now() - start >= 300);
+  assert.equal(counts.get('Vendor/rpm'), 6);
+  records = JSON.parse(fs.readFileSync(file)).entries;
+  assert.deepEqual(record('Vendor/rpm').strengths.reasoning.levels, ['low','high','max']);
   ids.push('Vendor/interrupted');
   await pool.discover();
   const controller = new AbortController(), started = new Promise(resolve => { interrupted = resolve; });
@@ -152,6 +192,8 @@ try {
   await assert.rejects(pending);
   await probeModels(pool);
   assert.equal(counts.get('Vendor/interrupted'), 1);
+  ids.pop();
+  await pool.discover();
   records = JSON.parse(fs.readFileSync(file)).entries;
   for (const entry of Object.values(records)) {
     assert(!('checkedAt' in entry)); assert(!('history' in entry)); assert(!('requests' in entry));
@@ -165,6 +207,50 @@ try {
     method: body ? 'POST' : 'GET', headers: { authorization: 'Bearer ' + token, ...(body ? { 'content-type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}) });
   let state = await (await api('state')).json();
+  assert.deepEqual(state.models.filter(m => m.kind === 'special').map(m => m.typeLabel), ['决策','智能路由','推理路由','文字识别']);
+  for (const id of special) {
+    assert(!counts.has(id));
+    assert.equal((await api('capacity', { id, revision: state.settings.revision })).status, 409);
+  }
+  const beforeRetry = catalogs;
+  assert.equal((await api('recheck', {})).status, 400);
+  const retry = await api('recheck', { id: 'Vendor/ignored-effort' });
+  assert.equal(retry.status, 200);
+  assert.equal(catalogs, beforeRetry);
+  assert.equal(counts.get('Vendor/ignored-effort'), 12);
+  assert.equal(counts.get('Vendor/rpm'), 6);
+  assert.equal(counts.get('Vendor/new'), 5);
+  assert.equal(counts.get('Vendor/schema-only'), 5);
+  assert.equal((await api('recheck', { id: 'Vendor/rpm' })).status, 200);
+  assert.equal(counts.get('Vendor/rpm'), 11);
+  assert.equal(catalogs, beforeRetry);
+  const connection = await api('lifetime');
+  const reader = connection.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function event() {
+    for (;;) {
+      while (!buffer.includes('\n\n')) buffer += (await reader.read()).value;
+      const cut = buffer.indexOf('\n\n'), packet = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      if (packet.startsWith('data: ')) return JSON.parse(packet.slice(6));
+    }
+  }
+  let release;
+  holdProbe = new Promise(resolve => { release = resolve; });
+  ids.push('Vendor/slow', 'Vendor/quick');
+  const refreshing = api('refresh', {});
+  try {
+    const listing = await event();
+    assert.deepEqual(listing.pending, ['Vendor/slow', 'Vendor/quick']);
+    assert.equal(listing.models.length, ids.length);
+    assert.equal((await event()).id, 'Vendor/quick');
+    const during = (await (await api('state')).json()).models;
+    assert.equal(during.find(m => m.id === 'Vendor/slow').checking, true);
+    assert.equal(during.find(m => m.id === 'Vendor/quick').strengths.reasoning.status, 'known');
+  } finally { release(); }
+  assert.equal((await event()).id, 'Vendor/slow');
+  assert.equal((await refreshing).status, 200);
+  await reader.cancel();
   const configured = state.models.find(model => model.name === 'Vendor/new');
   assert.equal(configured.capacity, 64000); assert.equal(configured.limit, 2000000); assert.equal(configured.effective, 1900000);
   assert.deepEqual(configured.strengths.reasoning.levels, ['low', 'high']);
@@ -175,11 +261,15 @@ try {
   assert.deepEqual(await test.json(), { capacity: 1000000 });
   const checked = (await (await api('state')).json()).models.find(model => model.id === measured.id);
   assert.equal(checked.capacity, 1000000); assert.equal(checked.limit, 500000);
-  assert.equal((await api('capacity', { id: configured.id, revision: state.settings.revision })).status, 200);
+  const replaced = await (await api('capacity', { id: configured.id, revision: state.settings.revision })).json();
+  assert.equal(replaced.capacity, 1000000);
+  state = await (await api('state')).json();
+  assert.equal(replaced.revision, state.settings.revision);
+  assert.equal(readSettings(root).modelCapacities[key], undefined);
   assert.equal((await api('capacity', { id: measured.id, revision: state.settings.revision })).status, 200);
   allowCapacity = false;
   const manual = (await (await api('state')).json()).models.find(model => model.id === configured.id);
-  assert.equal(manual.capacity, 64000); assert.equal(manual.detectedCapacity, 1000000);
+  assert.equal(manual.capacity, 1000000); assert.equal(manual.capacitySource, 'context-requests');
   assert.equal(manual.limit, 2000000);
   const previousCatalogs = catalogs;
   state = await (await api('settings', { ...state.settings, providers: [...state.settings.providers,

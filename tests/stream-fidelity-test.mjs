@@ -48,6 +48,10 @@ assert(!chatEndpointUnavailable(404, { error: { message: 'Original processing fa
 assert(chatEndpointUnavailable(404, { detail: 'Not Found' }));
 assert(chatEndpointUnavailable(404, undefined, '<html><pre>Cannot POST /v1/responses</pre></html>'));
 assert(!chatEndpointUnavailable(400, { error: { message: 'Unsupported tool' } }));
+assert(chatEndpointUnavailable(400, { error: { message: 'LiteLLM: Unsupported endpoint: /v1/responses' } }));
+assert(chatEndpointUnavailable(400, { error: { message: 'Responses API is not supported by this model' } }));
+assert(!chatEndpointUnavailable(400, { error: { message: 'Unsupported parameter in Responses API' } }));
+assert(!chatEndpointUnavailable(429, { error: { message: 'Responses API is not supported' } }));
 assert(!chatEndpointUnavailable(502)); assert(chatEndpointUnavailable(404, { error: { code: 'unsupported_endpoint' } }));
 checks.push('Stream errors retain their original object; upstream transport aborts are not user cancellations');
 

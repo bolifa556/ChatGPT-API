@@ -27,6 +27,11 @@ const upstream = http.createServer(async (req, res) => {
     assert(['/custom/v2/chat/completions', '/custom/v2/responses'].includes(req.url), 'The explicit API prefix was rewritten');
     const chunks = []; for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks)); records.push({ url: req.url, headers: req.headers, body });
+    if (body.model === '词元计划/responses-only' && body.tools?.[13]?.search_content_types) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { message: 'LiteLLM: OpenAIException - tools[13]: unknown field `search_content_types`, expected one of `filters`, `external_web_access`' } }));
+      return;
+    }
     const id = 'fixture_' + ++serial;
     if (req.url.endsWith('/chat/completions')) {
       const base = { id, model: 'actual-upstream-model', service_tier: body.service_tier };
@@ -105,6 +110,24 @@ try {
     }
   } finally { ws.terminate(); }
   assert.equal(JSON.stringify(payload), original);
+  const web = { type: 'web_search', external_web_access: true, filters: { allowed_domains: ['example.com'] }, search_context_size: 'low' };
+  const tools = [...Array.from({length:13}, (_,i)=>({ type:'function', name:'lookup'+i, parameters:{type:'object'} })),
+    { ...web, search_content_types:['text'] }];
+  const search = async model => {
+    const r = await fetch(base + '/v1/responses', { method:'POST', headers:{'content-type':'application/json'},
+      body:JSON.stringify({ model, input:[{role:'user',content:'test'}], tools }) });
+    assert.equal(r.status,200,await r.text());
+  };
+  const beforeSearch = records.length;
+  await search('词元计划/responses-only');
+  assert.equal(records.length,beforeSearch+2);
+  assert.deepEqual(records.at(-2).body.tools[13],tools[13]);
+  assert.deepEqual(records.at(-1).body.tools, [...records.at(-2).body.tools.slice(0,13),web]);
+  await search('词元计划/responses-only');
+  assert.equal(records.length,beforeSearch+3);
+  assert.deepEqual(records.at(-1).body.tools[13],web);
+  await search('GPT/gpt-responses');
+  assert.deepEqual(records.at(-1).body.tools[13],tools[13]);
   assert(records.every(record => !JSON.stringify(record.body).includes('server-hosted image_generation')));
   checks.push('WebSocket shares the same lossless preparation; no hosted-tool injection, invented instructions or extra generation');
   console.log(JSON.stringify({ passed: true, checks }));

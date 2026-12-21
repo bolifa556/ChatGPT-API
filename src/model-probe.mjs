@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import path from 'node:path';
 import { isGptModel } from './history-compat.mjs';
 import { imageCapabilities } from './image-compat.mjs';
@@ -9,7 +10,9 @@ import { atomicPrivate, overrideKey } from './settings.mjs';
 import { requestWithAbort, releaseResponseBody } from './transport.mjs';
 import { decodedStream, ssePackets } from './sse.mjs';
 
-const unknown = () => ({ status: 'unknown', levels: [], highest: null, source: 'effort-requests' });
+const unknown = reason => ({ status: 'unknown', levels: [], highest: null, source: 'effort-requests', reason });
+const transient = status => status === 429 ? 'limited' : status >= 500 || status === 408 ? 'unavailable' :
+  [401,403].includes(status) ? 'denied' : 'unconfirmed';
 const read = (file, fallback = {}) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; } };
 function message(data) {
   if (typeof data?.error === 'string') return data.error;
@@ -69,6 +72,7 @@ async function responseData(response) {
 function requester(pool, model, signal) {
   const target = pool.target(model.id);
   let chat = usesChat({ model: target.model }, target.metadata);
+  let learningChat = false;
   async function send({ effort, input = '1' } = {}) {
     const ms = effort ? 10000 : 90000;
     const timeout = AbortSignal.timeout(ms);
@@ -86,11 +90,16 @@ function requester(pool, model, signal) {
         body: JSON.stringify(payload), dispatcher: target.dispatcher, signal: requestSignal, headersTimeout: ms, bodyTimeout: ms });
       const data = await responseData(response);
       if (!chat && chatEndpointUnavailable(response.statusCode, data, message(data))) {
-        chat = true;
+        chat = learningChat = true;
         releaseResponseBody(response.body);
         return send({ effort, input });
       }
-      return { status: response.statusCode, data };
+      const result = { status: response.statusCode, data, headers: response.headers };
+      if (learningChat && accepted(result)) {
+        pool.rememberChat(target);
+        learningChat = false;
+      }
+      return result;
     } finally { releaseResponseBody(response?.body); }
   }
   return send;
@@ -102,6 +111,37 @@ function accepted({ status, data }) {
       data.choices?.some?.(choice => !choice.error && ['stop','length'].includes(choice.finish_reason)));
 }
 
+// Share a request budget across models on the same source, only during this check.
+function paced(send, budget, signal) {
+  return async options => {
+    for (let attempt = 0; ; attempt++) {
+      while (!budget.stopped && budget.next > Date.now())
+        await sleep(budget.next - Date.now(), undefined, { signal });
+      if (budget.stopped) return { status: 429 };
+      const started = Date.now();
+      budget.next = started + budget.interval;
+      const result = await send(options);
+      const headers = result.headers;
+      const rpm = Number(headers['x-ratelimit-limit-requests']);
+      if (Number.isFinite(rpm) && rpm >= 1) budget.interval = Math.ceil(60000 / rpm);
+      if (result.status === 429) {
+        const retry = headers['retry-after'];
+        const ms = Number(headers['retry-after-ms']) ||
+          (Number.isFinite(Number(retry)) ? Number(retry) * 1000 : Date.parse(retry) - Date.now());
+        if (attempt >= 2 || ms > 65000 || /insufficient_quota|billing_hard_limit/.test(result.data?.error?.code)) {
+          budget.stopped = true;
+          return result;
+        }
+        budget.interval ||= 1000;
+        budget.next = Math.max(budget.next, Date.now() + (ms >= 0 ? Math.max(ms, 250) : attempt ? 60000 : 5000));
+        continue;
+      }
+      budget.next = Math.max(budget.next, started + budget.interval);
+      return result;
+    }
+  };
+}
+
 async function reasoningProbe(send) {
   const levels = [];
   for (const effort of PROBE_REASONING_LEVELS) {
@@ -109,16 +149,18 @@ async function reasoningProbe(send) {
     if (accepted(result)) {
       const actual = result.data.reasoning?.effort ?? result.data.reasoning_effort;
       if (!actual || actual === effort) levels.push(effort);
-    } else if (![400,422].includes(result.status)) return unknown();
+    } else if (![400,422].includes(result.status)) return unknown(transient(result.status));
+    else if (!/reasoning|effort|(?:level|variant).*(?:supported|expected)/i.test(
+      String(result.data?.error?.param || '') + ' ' + message(result.data))) return unknown('rejected');
   }
-  if (!levels.length) return unknown();
+  if (!levels.length) return unknown('no-levels');
   // A gateway ignoring the field will accept even a bogus value.
   if (levels.length === PROBE_REASONING_LEVELS.length) {
     const control = await send({ effort: 'invalid_probe' });
-    if (![400,422].includes(control.status)) return unknown();
+    if (![400,422].includes(control.status)) return unknown(accepted(control) ? 'ignored' : transient(control.status));
     const declared = probeLevels(control.data);
     if (declared.length) return strengthLevels(levels.filter(level => declared.includes(level)), 'effort-requests');
-    if (!/reasoning|effort|invalid_probe/i.test(message(control.data) + control.data?.error?.param)) return unknown();
+    if (!/reasoning|effort|invalid_probe/i.test(message(control.data) + control.data?.error?.param)) return unknown('unconfirmed');
   }
   return strengthLevels(levels, 'effort-requests');
 }
@@ -163,14 +205,24 @@ export async function probeCapacity(pool, model, signal) {
   return capacity;
 }
 
-export async function probeModels(pool, { signal } = {}) {
+// Catalog aliases without a fixed chat context or reasoning menu.
+export function specialModelType(model) {
+  const id = model._upstreamId || model.id;
+  if (/(?:^|\/)smart\/default$/i.test(id)) return '智能路由';
+  if (/(?:^|\/)smart\/reasoning$/i.test(id)) return '推理路由';
+  if (/(?:^|\/)unlimited-ocr$/i.test(id)) return '文字识别';
+  if (/^(?:词元计划\/)?decision$/i.test(id)) return '决策';
+}
+
+export async function probeModels(pool, { signal, manual = false, recheck, onStart, onResult } = {}) {
   const file = path.join(pool.root, 'data/cache/model-contexts.json');
   const official = officialModels(pool.root);
-  const cache = rememberContexts({ file, pool, models: pool.models.filter(model => !imageCapabilities(model).known) });
-  const models = pool.models.filter(model => !isGptModel(model._upstreamId) &&
-    pool.saved.statuses?.some(source => source.id === model._providerId && source.ready));
+  const candidates = pool.models.filter(model => !specialModelType(model));
+  const cache = rememberContexts({ file, pool, models: candidates.filter(model => !imageCapabilities(model).known) });
+  const models = candidates.filter(model => !isGptModel(model._upstreamId) &&
+    (recheck ? model.id === recheck : pool.saved.statuses?.some(source => source.id === model._providerId && source.ready)));
   // Reserve each URL/model once, including when two profiles share a catalog.
-  const pending = [], updated = new Map();
+  const queues = new Map(), updated = new Map();
   for (const model of models) {
     const profile = pool.profile(model._providerId);
     const key = contextKey(profile.baseUrl, model._upstreamId);
@@ -182,31 +234,44 @@ export async function probeModels(pool, { signal } = {}) {
     for (const field of image ? ['complexity', 'quality'] : ['reasoning']) {
       const prior = record.strengths?.[field];
       let value = strengths[field];
-      if (value.status === 'unknown' || value.source === 'model-validation') {
-        if (image || configured[field] || prior && !['probe', 'probe-confirmed', 'model-validation'].includes(prior.source)) continue;
-        value = unknown();
-        pending.push({ model, record });
+      if (value.status === 'unknown' || value.source === 'model-validation' || recheck && value.source === 'effort-requests') {
+        const retry = manual && prior?.status === 'unknown' && prior.source === 'effort-requests' &&
+          (!prior.reason || ['limited','unavailable','denied'].includes(prior.reason));
+        if (image || !recheck && (configured[field] || prior && !retry && !['probe', 'probe-confirmed', 'model-validation'].includes(prior.source))) continue;
+        value = unknown('pending');
+        if (!queues.has(profile.id)) queues.set(profile.id, { items: [], next: 0, interval: 0 });
+        queues.get(profile.id).items.push({ model, record, prior });
       } else if (JSON.stringify(value) === JSON.stringify(prior)) continue;
       record.strengths ||= {};
       record.strengths[field] = value;
       updated.set(key, record.strengths);
     }
   }
-  let next = 0;
+  const lanes = [...queues.values()];
+  onStart?.(lanes.flatMap(queue => queue.items.map(item => item.model.id)));
+  lanes.push(...lanes.filter(queue => queue.items.length > 1));
   async function worker() {
-    while (next < pending.length) {
+    while (lanes.length) {
+      const queue = lanes.shift();
+      if (!queue.items.length) continue;
       signal?.throwIfAborted();
-      const { model, record } = pending[next++];
+      const { model, record, prior } = queue.items.shift();
+      if (queue.items.length) lanes.push(queue);
       try {
-        record.strengths.reasoning = await reasoningProbe(requester(pool, model, signal));
-      } catch { signal?.throwIfAborted(); }
+        record.strengths.reasoning = await reasoningProbe(paced(requester(pool, model, signal), queue, signal));
+      } catch {
+        record.strengths.reasoning = unknown('unavailable');
+        signal?.throwIfAborted();
+      }
+      if (prior?.status === 'known' && record.strengths.reasoning.status === 'unknown') record.strengths.reasoning = prior;
+      onResult?.(model.id, record.strengths.reasoning);
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(4, pending.length) }, worker));
+    await Promise.all(Array.from({ length: Math.min(4, lanes.length) }, worker));
   } finally {
     // Do not mark queued models as checked when the window closes mid-refresh.
-    const skipped = new Set(pending.slice(next).map(item => item.record.strengths));
+    const skipped = new Set([...queues.values()].flatMap(queue => queue.items.map(item => item.record.strengths)));
     if (updated.size) {
       const latest = read(file, cache);
       for (const [key, strengths] of updated) if (!skipped.has(strengths)) {

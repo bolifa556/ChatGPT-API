@@ -12,6 +12,9 @@ for (const model of ['custom/model', 'GPT/gpt-fixture', 'vllm/fixture', '词元�
 }
 assert(usesChat({ model: '词元计划/fixture' }));
 assert(!usesChat({ model: 'custom/model' }));
+assert(usesChat({}, { supported_endpoints: '/v1/chat/completions' }));
+assert(!usesChat({ model: '词元计划/fixture' }, { supported_endpoints: ['/v1/chat/completions', '/v1/responses'] }));
+assert(!usesChat({}, { supported_endpoints: '/responses', _protocol: 'chat' }));
 checks.push('Declared endpoints choose the protocol independently of names; absent declarations retain compatibility');
 
 const source = { model: 'custom/model', instructions: 'Original native instructions', service_tier: 'priority',
@@ -117,6 +120,10 @@ for (const early of [false, true]) {
 checks.push('JSON and streamed source annotations retain URLs, offsets and titles; actual model and Fast metadata survive');
 
 for (const [base, expectedBase] of [['https://example.com', 'https://example.com/v1'], ['https://example.com/custom/v2/', 'https://example.com/custom/v2'], ['https://example.com/proxy/v1/responses', 'https://example.com/proxy/v1'], ['https://example.com/custom/v2/chat/completions', 'https://example.com/custom/v2']]) assert.equal(normalizeBaseUrl(base), expectedBase);
+for (const suffix of ['', '/', '/v1', '/v1/', '/chat/completions', '/v1/chat/completions/', '/v1/responses', '/v1/completions']) {
+  for (const origin of ['example.com','https://example.com']) assert.equal(normalizeBaseUrl(origin + suffix),'https://example.com/v1');
+  assert.equal(normalizeBaseUrl('localhost:9000' + suffix), 'http://localhost:9000/v1');
+}
 checks.push('Explicit API prefixes survive normalization; a bare origin retains the conventional default');
 const headers = { 'x-openai-internal-codex-responses-lite': 'true', 'x-codex-turn-state': 'original-state' };
 assert.deepEqual(gatewayResponseHeaders(headers, true, ''), headers);

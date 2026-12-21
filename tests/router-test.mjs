@@ -60,6 +60,10 @@ function peer(name){
    socket.on('message', raw => {
     const event = JSON.parse(raw);
     records.push({name, transport:'ws', event, headers:req.headers});
+    if (event.tools?.some(t=>t.search_content_types)) {
+     socket.send(JSON.stringify({type:'error',status:400,error:{code:'unknown_parameter',param:'tools[0].search_content_types'},stream_id:event.stream_id}));
+     return;
+    }
     if (event.model === 'GPT/gpt-6-sol') {
      socket.send(JSON.stringify({ type:'error', status:400, error:{code:'unsupported_event',message:'WebSocket unavailable for this model'},stream_id:event.stream_id }));
      return;
@@ -137,6 +141,11 @@ try{
  assert.deepEqual(records.at(-1).event.input,[readable]);
  await websocket(base,'gpt-6-sol',{},resumed);
  assert.deepEqual(records.at(-1).event.input,resumed);
+ const beforeSearch = records.length;
+ const web = { type:'web_search', filters:{allowed_domains:['example.com']}, external_web_access:true };
+ await websocket(base,'Other/test-model',{},[{type:'additional_tools',tools:[{...web,search_content_types:['text']}]},{role:'user',content:'test'}]);
+ assert.deepEqual(records.slice(beforeSearch).map(x=>x.transport),['ws','ws']);
+ assert.deepEqual(records.at(-1).event.tools,[web]);
  const beforeUnsupported = records.length;
  await websocket(base,'GPT/gpt-6-sol');
  assert.deepEqual(records.slice(beforeUnsupported).map(x=>x.transport),['ws','http']);

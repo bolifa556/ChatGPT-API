@@ -9,8 +9,15 @@ function connectLifetime() {
   lifetime = new AbortController();
   fetch('/api/lifetime', { headers: { authorization: 'Bearer ' + token }, signal: lifetime.signal }).then(async response => {
     if (!response.ok) return;
-    const reader = response.body.getReader();
-    while (!(await reader.read()).done) {}
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      const packets = (buffer + value).split('\n\n');
+      buffer = packets.pop();
+      for (const packet of packets) if (data && packet.startsWith('data: ')) progressEvent(JSON.parse(packet.slice(6)));
+    }
   }).catch(() => {});
 }
 connectLifetime();
@@ -94,6 +101,38 @@ async function api(route, body) {
   const result = await response.json(); if (!response.ok) throw new Error(result.error || '操作未完成。'); return result;
 }
 function toast(message) { clearTimeout(toastTimer); $('#toast').textContent = message; $('#toast').hidden = false; toastTimer = setTimeout(() => { $('#toast').hidden = true; }, 5500); }
+function ask(title, body, action, target = '', danger = false) {
+  const dialog = $('#app-dialog');
+  if (dialog.open) return Promise.resolve(false);
+  closeChoice();
+  hideHint();
+  $('#dialog-title').textContent = title;
+  $('#dialog-body').textContent = body;
+  $('#dialog-target').textContent = target;
+  $('#dialog-target').hidden = !target;
+  dialog.querySelector('.secondary').hidden = !action;
+  dialog.querySelector('.primary').textContent = action || '知道了';
+  dialog.classList.toggle('destructive', danger);
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'accept'), { once: true }));
+}
+const hint = $('#hint');
+function hideHint() { hint.hidden = true; }
+function showHint(event) {
+  const anchor = event.target.closest('[data-hint]');
+  if (!anchor || (event.type === 'focusin' && !anchor.matches(':focus-visible'))) return;
+  const clipped = anchor.scrollWidth > anchor.clientWidth;
+  const text = clipped && anchor.matches('.strength-levels') ? anchor.textContent : anchor.dataset.hint;
+  if (!text || (!clipped && anchor.matches('td,td strong'))) return;
+  const rect = anchor.getBoundingClientRect();
+  hint.textContent = text;
+  hint.hidden = false;
+  hint.style.left = Math.max(8, Math.min(innerWidth - hint.offsetWidth - 8, rect.left + (rect.width - hint.offsetWidth) / 2)) + 'px';
+  hint.style.top = (rect.top > hint.offsetHeight + 12 ? rect.top - hint.offsetHeight - 7 : rect.bottom + 7) + 'px';
+}
+for (const name of ['pointerover', 'focusin']) document.addEventListener(name, showHint);
+for (const name of ['pointerout', 'focusout', 'pointerdown', 'keydown', 'scroll']) document.addEventListener(name, hideHint, true);
 function changed() {
   dirty = true;
   clearTimeout(saveTimer);
@@ -130,39 +169,50 @@ async function saveChanges() {
         provider.keyConfigured = saved.keyConfigured;
         if (sent.apiKey && sent.apiKey === provider.apiKey) delete provider.apiKey;
       }
-      if (result.addedSource) refreshCatalog(false);
+      if (result.addedSource) refreshCatalog(false, result.addedIds);
     } catch (error) { dirty = true; toast(error.message); return false; }
   }
   return true;
 }
-async function refreshCatalog(manual) {
+const checkingSources = new Set();
+function updateBadges() {
+  for (const card of document.querySelectorAll('.source-card')) {
+    const provider = draft.providers.find(p => p.id === card.dataset.id);
+    if (provider) showSourceStatus(card, provider);
+  }
+}
+async function refreshCatalog(manual, ids = []) {
   const button = $('#refresh-models');
   const ticket = ++refreshing;
   button.disabled = true;
+  for (const id of ids) checkingSources.add(id);
+  if (ids.length) updateBadges();
   try {
     const result = manual ? await api('refresh', {}) : await api('state?ready');
     if (ticket !== refreshing) return;
     Object.assign(data, { models: result.models, sources: result.sources, automaticImageModels: result.automaticImageModels });
     if (!$('#sources').contains(document.activeElement)) renderSources();
-    else for (const card of document.querySelectorAll('.source-card')) {
-      const provider = draft.providers.find(p => p.id === card.dataset.id);
-      if (provider) showSourceStatus(card, provider);
-    }
     if (!$('.model-editor')) renderModels();
     updateCounts();
   } catch (error) { toast(error.message); }
-  finally { if (ticket === refreshing) button.disabled = false; }
+  finally {
+    if (ticket === refreshing) {
+      checkingSources.clear();
+      updateBadges();
+      button.disabled = false;
+    }
+  }
 }
 function field(provider, name, label, placeholder = '', full = false) {
   const secret = name === 'apiKey';
   if (secret) {
     const masked = Boolean(provider.keyConfigured && !provider.apiKey), id = 'key-' + provider.id;
-    return '<div class="field full"><label for="' + id + '">API Key</label><div class="key-input"><input id="' + id + '" data-field="apiKey" data-masked="' + masked + '" type="password" autocomplete="new-password" spellcheck="false" value="' + escape(masked ? savedKeyMask : provider.apiKey || '') + '" placeholder="输入 API Key" aria-label="' + escape('API Key · ' + provider.name) + '"><button class="icon-button reveal" type="button" aria-label="' + escape('显示 API Key · ' + provider.name) + '" title="显示 Key" aria-pressed="false">' + eyeIcon(false) + '</button></div></div>';
+    return '<div class="field full"><label for="' + id + '">API Key</label><div class="key-input"><input id="' + id + '" data-field="apiKey" data-masked="' + masked + '" type="password" autocomplete="new-password" spellcheck="false" value="' + escape(masked ? savedKeyMask : provider.apiKey || '') + '" placeholder="输入 API Key" aria-label="' + escape('API Key · ' + provider.name) + '"><button class="icon-button reveal" type="button" aria-label="' + escape('显示 API Key · ' + provider.name) + '" data-hint="显示 Key" aria-pressed="false">' + eyeIcon(false) + '</button></div></div>';
   }
   return '<label class="field' + (full ? ' full' : '') + '"><span>' + label + '</span><input data-field="' + name + '" type="text" autocomplete="off" value="' + escape(provider[name] || '') + '" placeholder="' + escape(placeholder) + '" aria-label="' + escape(label + ' · ' + provider.name) + '"></label>';
 }
 function sourceTitle(provider) {
-  return '<strong class="source-name" title="' + escape(provider.name) + '">' + escape(provider.name) + '</strong><button class="quiet-action rename-source" type="button" aria-label="' + escape('重命名 ' + provider.name) + '">' + pencilIcon + '<span>重命名</span></button>';
+  return '<strong class="source-name" data-hint="' + escape(provider.name) + '">' + escape(provider.name) + '</strong><button class="quiet-action rename-source" type="button" aria-label="' + escape('重命名 ' + provider.name) + '">' + pencilIcon + '<span>重命名</span></button>';
 }
 function renderSourceFilters() {
   const filter = $('#model-source-filter'), selected = filter.value;
@@ -172,7 +222,7 @@ function bindSourceTitle(card, provider) {
   const title = card.querySelector('.source-title');
   title.innerHTML = sourceTitle(provider);
   title.querySelector('.rename-source').onclick = () => {
-    title.innerHTML = '<form class="rename-form"><input class="rename-input" type="text" value="' + escape(provider.name) + '" aria-label="来源名称" maxlength="100" required autocomplete="off"><button class="quiet-action rename-confirm" type="submit">确定</button><button class="quiet-action rename-cancel" type="button">取消</button></form>';
+    title.innerHTML = '<form class="rename-form"><input class="rename-input" type="text" value="' + escape(provider.name) + '" aria-label="来源名称" maxlength="100" autocomplete="off"><button class="quiet-action rename-confirm" type="submit">确定</button><button class="quiet-action rename-cancel" type="button">取消</button></form>';
     const form = title.querySelector('form'), input = form.querySelector('input');
     let finished = false;
     const close = () => { finished = true; bindSourceTitle(card, provider); };
@@ -182,7 +232,7 @@ function bindSourceTitle(card, provider) {
     };
     form.onsubmit = event => {
       event.preventDefault(); const name = input.value.trim();
-      input.setCustomValidity(name ? '' : '请输入来源名称。'); if (!input.reportValidity()) return;
+      if (!name) { toast('请输入来源名称。'); input.focus(); return; }
       if (provider.name !== name) { provider.name = name; changed(); renderSourceFilters(); renderModels(); }
       card.querySelector('[data-field=baseUrl]').setAttribute('aria-label', 'API 地址 · ' + name);
       card.querySelector('[data-field=apiKey]').setAttribute('aria-label', 'API Key · ' + name);
@@ -192,7 +242,6 @@ function bindSourceTitle(card, provider) {
       card.querySelector('.remove').setAttribute('aria-label', '移除 ' + name);
       close();
     };
-    input.oninput = () => input.setCustomValidity('');
     form.querySelector('.rename-cancel').onclick = close;
     form.onkeydown = event => { if (event.key === 'Escape') { event.preventDefault(); close(); } };
     input.focus(); input.select();
@@ -208,7 +257,7 @@ function bindKey(card, provider) {
   const input = card.querySelector('[data-field=apiKey]'), button = card.querySelector('.reveal');
   const update = () => {
     const visible = input.type === 'text'; button.innerHTML = eyeIcon(visible);
-    button.setAttribute('aria-pressed', String(visible)); button.title = visible ? '隐藏 Key' : '显示 Key';
+    button.setAttribute('aria-pressed', String(visible)); button.dataset.hint = visible ? '隐藏 Key' : '显示 Key';
     button.setAttribute('aria-label', (visible ? '隐藏' : '显示') + ' API Key · ' + provider.name);
   };
   const hide = () => {
@@ -238,6 +287,12 @@ function bindKey(card, provider) {
 function showSourceStatus(card, provider) {
   const state = data.sources.find(source => source.id === provider.id);
   const badge = card.querySelector('.status-pill');
+  if (provider.enabled && checkingSources.has(provider.id)) {
+    badge.textContent = '检测中…';
+    badge.classList.remove('failed');
+    card.querySelector('.source-error').textContent = '';
+    return;
+  }
   badge.textContent = !provider.enabled ? '已停用' : state?.models ? state.models + ' 个模型' + (state.cached ? ' · 缓存' : '') : state?.error ? '连接失败' : '未加载';
   badge.classList.toggle('failed', Boolean(provider.enabled && state?.error));
   card.querySelector('.source-error').textContent = provider.enabled && state?.error || '';
@@ -275,9 +330,9 @@ function renderSources() {
       }
       changed(); updateCounts();
     });
-    card.querySelector('.remove').onclick = () => {
+    card.querySelector('.remove').onclick = async () => {
       if (!draft.providers.some(p => p !== provider && p.enabled)) { toast('请至少保留一个启用的 API 来源。'); return; }
-      if (!confirm('移除“' + provider.name + '”？已有聊天记录不会被删除。')) return;
+      if (!await ask('移除 API 来源？', '此来源的密钥和模型设置将从控制台移除。已有聊天记录会保留。', '移除来源', provider.name, true)) return;
       draft.providers = draft.providers.filter(item => item.id !== provider.id);
       for (const key of Object.keys(draft.contextOverrides)) if (JSON.parse(key)[0] === provider.id) delete draft.contextOverrides[key];
       for (const key of Object.keys(draft.imageStrengths || {})) if (JSON.parse(key)[0] === provider.id) delete draft.imageStrengths[key];
@@ -303,8 +358,8 @@ function capabilityFor(model, field) {
   const values = ordered ? [...levels].sort((a, b) => ranks[a.toLowerCase()] - ranks[b.toLowerCase()]) : levels;
   return { status: 'known', levels: values, highest: ordered ? values.at(-1) : null, source: 'manual' };
 }
-function editable(model, field, content, className = '') {
-  return '<button type="button" class="model-value ' + className + '" data-edit="' + field + '" data-key="' + escape(model.overrideKey) + '" aria-label="' + escape('修改 ' + model.name + ' ' + ({ context: '当前配置', capacity: '已知容量', reasoning: '思考档位', complexity: '图片思考档位', quality: '画质档位' })[field]) + '" title="点击修改">' + escape(content) + '</button>';
+function editable(model, field, content, className = '', hint = '') {
+  return '<button type="button" class="model-value ' + className + '" data-edit="' + field + '" data-key="' + escape(model.overrideKey) + '" aria-label="' + escape('修改 ' + model.name + ' ' + ({ context: '当前配置', capacity: '已知容量', reasoning: '思考档位', complexity: '图片思考档位', quality: '画质档位' })[field]) + '" data-hint="' + escape(hint) + '">' + escape(content) + '</button>';
 }
 function configuredWindow(model, capacity) {
   return draft.contextOverrides[model.overrideKey] || Math.min(capacity, model.maxDefaultContextWindow);
@@ -372,10 +427,57 @@ function editModel(button, model) {
     renderModels();
   };
 }
+const rechecking = new Set();
+function updateEffort(model) {
+  const row = document.querySelector('.effort-row[data-id="' + CSS.escape(model.id) + '"]');
+  if (row && !row.querySelector('.model-editor')) row.outerHTML = strengthCell(model);
+}
+function progressEvent(event) {
+  if (event.models) {
+    const pending = new Set(event.pending);
+    data.models = event.models;
+    for (const model of data.models) model.checking = pending.has(model.id);
+    if (!$('.model-editor')) renderModels();
+    updateCounts();
+    return;
+  }
+  const model = data.models.find(item => item.id === event.id);
+  if (!model) return;
+  model.checking = false;
+  (model.detectedStrengths || model.strengths).reasoning = event.reasoning;
+  updateEffort(model);
+}
+async function recheckModel(id) {
+  if (!await flush() || rechecking.has(id)) return;
+  const model = data.models.find(item => item.id === id);
+  if (!model || model.checking) return;
+  rechecking.add(id);
+  updateEffort(model);
+  try {
+    const result = await api('recheck', { id });
+    const fresh = result.models.find(item => item.id === id);
+    if (fresh) progressEvent({ id, reasoning: (fresh.detectedStrengths || fresh.strengths).reasoning });
+  } catch (error) { toast(error.message); }
+  finally {
+    rechecking.delete(id);
+    updateEffort(data.models.find(item => item.id === id) || model);
+  }
+}
 function strengthCell(model) {
   const title = capability => ({ catalog: '接口声明', 'native-catalog': '官方模型目录', documentation: '官方型号规格', 'model-validation': '接口声明', 'effort-requests': '请求测试', manual: '手动设置' })[capability?.source] || '';
   const text = capability => capability?.status === 'known' ? capability.levels.map(strengthLabel).join(' / ') : capability?.status === 'unsupported' ? '不支持' : '无法检测';
-  if (model.kind !== 'image') return editable(model, 'reasoning', text(capabilityFor(model, 'reasoning')), 'strength-levels');
+  if (model.kind !== 'image') {
+    const effort = capabilityFor(model, 'reasoning');
+    const hint = {
+      limited: '可自行填写或稍后点击检测。', unavailable: '可自行填写或稍后点击检测。',
+      denied: '请求被拒绝，请检查 Key 和模型权限后刷新目录。', ignored: '接口连无效档位也接受，无法确认设置是否生效。',
+      rejected: '接口拒绝了测试请求，无法确认思考档位。', 'no-levels': '没有确认可用的思考档位。'
+    }[effort?.reason];
+    const busy = model.checking || rechecking.has(model.id);
+    const value = editable(model, 'reasoning', text(effort), 'strength-levels', hint || (effort?.status === 'unknown' ? '接口返回的信息不足以确认档位。' : ''));
+    return '<div class="effort-row" data-id="' + escape(model.id) + '">' + (busy ? '<span role="status" class="model-note">正在检测…</span>' :
+      value + '<button type="button" class="measure" data-recheck aria-label="检测 ' + escape(model.name) + ' 的思考强度">检测</button>') + '</div>';
+  }
   const choice = draft.imageStrengths?.[model.overrideKey] || {};
   return '<div class="image-strengths">' + ['complexity', 'quality'].map(field => {
     const capability = capabilityFor(model, field), name = field === 'complexity' ? '思考' : '画质';
@@ -383,26 +485,56 @@ function strengthCell(model) {
     const levels = explicitStrengths(capability);
     if (!levels.length) return '<div class="strength-control"><span>' + name + '</span><span class="model-note">无法检测</span></div>';
     const value = levels.includes(choice[field]) ? choice[field] : levels.includes(capability.highest) ? capability.highest : '';
-    return '<div class="strength-control" title="' + escape(title(capability)) + '">' + editable(model, field, name, 'strength-name') + '<button type="button" class="choice-trigger compact image-strength" data-key="' + escape(model.overrideKey) + '" data-field="' + field + '" value="' + escape(value) + '" aria-label="' + escape(model.name + ' ' + name + '强度') + '"></button></div>';
+    return '<div class="strength-control" data-hint="' + escape(title(capability)) + '">' + editable(model, field, name, 'strength-name') + '<button type="button" class="choice-trigger compact image-strength" data-key="' + escape(model.overrideKey) + '" data-field="' + field + '" value="' + escape(value) + '" aria-label="' + escape(model.name + ' ' + name + '强度') + '"></button></div>';
   }).join('') + '</div>';
 }
 let measuringId;
 async function measureModel(model) {
-  if (measuringId || !confirm('实测 ' + model.name + ' 的容量？\n\n将向该来源发送最多 4 次长文本请求，合计最多约 267 万输入 Token，可能产生费用。不会发送聊天记录。')) return;
+  if (measuringId || !await ask('检测上下文容量？', '最多发送 4 次长文本请求，合计最多约 267 万输入 Token，可能产生费用。检测不会发送你的聊天记录。', '开始检测', model.name)) return;
   if (!await flush()) return;
   measuringId = model.id;
+  const previous = draft.modelCapacities?.[model.overrideKey];
   renderModels();
   try {
     const result = await api('capacity', { id: model.id, revision: draft.revision });
     const current = data.models.find(item => item.id === model.id);
-    if (current) Object.assign(current, { detectedCapacity: result.capacity, capacitySource: 'context-requests' });
-    toast('实测容量 ' + contextText(result.capacity) + (draft.modelCapacities?.[model.overrideKey] ? '，保留手动设置。' : '。'));
+    if (result.revision) {
+      draft.revision = data.settings.revision = result.revision;
+      delete data.settings.modelCapacities[model.overrideKey];
+    }
+    if (current) Object.assign(current, { capacity: result.capacity, detectedCapacity: result.capacity, capacitySource: 'context-requests' });
+    if (previous && draft.modelCapacities[model.overrideKey] === previous) {
+      delete draft.modelCapacities[model.overrideKey];
+      // A console started before the update only writes the measurement cache.
+      if (!result.revision) {
+        dirty = true;
+        if (!await flush()) return;
+      }
+    }
+    toast('实测容量 ' + contextText(result.capacity) + '。');
   } catch (error) { toast(error.message); }
   finally { measuringId = null; if (!$('.model-editor')) renderModels(); }
 }
+function capacityCell(model, capacity) {
+  const manual = Boolean(draft.modelCapacities?.[model.overrideKey]);
+  const measured = !manual && model.capacitySource === 'context-requests';
+  const label = manual ? '手动设置' : measured ? '已实测' : '默认值';
+  return '<div class="capacity-row">' + editable(model, 'capacity', contextText(capacity), measured ? 'measured' : '', label) + measureButton(model) + '</div>';
+}
 function measureButton(model) {
   return '<button class="measure" data-measure="' + escape(model.id) + '" type="button" ' + (measuringId ? 'disabled ' : '') +
-    'aria-label="实测 ' + escape(model.name) + ' 容量">' + (measuringId === model.id ? '检测中' : '实测') + '</button>';
+    'aria-label="检测 ' + escape(model.name) + ' 容量">' + (measuringId === model.id ? '检测中' : '检测') + '</button>';
+}
+const modelTypes = {
+  '智能路由': ['<path d="M3 12h4c5 0 5-7 10-7h4m-4-3 4 3-4 3M7 12c5 0 5 7 10 7h4m-4-3 4 3-4 3"/>', '智能路由是多个模型共用的入口。它根据任务内容自动选择合适的模型来回答。'],
+  '推理路由': ['<circle cx="5" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M7.5 18H17a3 3 0 0 0 0-6H7a3 3 0 0 1 0-6h8.5"/>', '推理路由是面向复杂问题的模型入口。它会为数学推导、逻辑分析等任务选择合适的推理模型。'],
+  '文字识别': ['<path d="M3 8V4h4m10 0h4v4M3 16v4h4m10 0h4v-4M8 9h8m-4 0v7m-2 0h4"/>', '文字识别（OCR）是把图中文字转成文本的技术。它可以提取截图、照片或扫描件中的文字，方便复制和编辑。'],
+  '决策': ['<path d="m12 3 9 9-9 9-9-9zM9 12l2 2 4-4"/>', '决策模型用于在多个选项中做出判断。它可以根据输入内容和给定条件，选择下一步操作。'],
+  '图片': ['<rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="9.5" r="1.5"/><path d="m4 18 5-5 3 3 4-5 5 6"/>', '图片模型专门用于生成和编辑图像。它可以根据文字描述绘图，也可以按要求修改已有图片。']
+};
+function typeMark(label) {
+  const [symbol, description] = modelTypes[label];
+  return '<span class="model-kind" tabindex="0" data-hint="' + escape(description) + '" aria-description="' + escape(description) + '">' + icon(symbol) + escape(label) + '</span>';
 }
 function renderModels() {
   if (!data) return;
@@ -413,20 +545,21 @@ function renderModels() {
   $('#filtered-count').textContent = models.length + ' 个模型'; $('#models-empty').hidden = models.length > 0;
   $('#model-rows').innerHTML = models.map(model => {
     const capacity = draft.modelCapacities?.[model.overrideKey] || model.detectedCapacity || model.capacity;
-    const actual = configuredWindow(model, capacity);
     const providerName = draft.providers.find(provider => provider.id === model.providerId)?.name || model.providerName;
+    const cells = '<tr><td><strong data-hint="' + escape(model.name) + '">' + escape(model.name) + '</strong></td><td data-hint="' + escape(providerName) + '">' + escape(providerName) + '</td><td>';
+    if (model.kind === 'special') return cells + typeMark(model.typeLabel) + '</td><td></td><td></td></tr>';
     if (model.kind === 'image') {
       const selected = defaultImage?.providerId === model.providerId && defaultImage.modelId === model.name;
       const automatic = selected && !draft.defaultImageModel;
       const control = model.image?.generation
         ? '<label class="image-default-choice' + (selected ? ' selected' : '') + '"><input type="checkbox" class="image-default" data-automatic="' + automatic + '" data-id="' + escape(model.id) + '" ' + (selected ? 'checked ' : '') + (automatic ? 'disabled ' : '') + 'aria-label="' + escape(model.name + ' · ' + providerName + ' 默认生图') + '"><span>默认生图' + (automatic ? '（自动）' : '') + '</span></label>'
         : '<span class="model-note">仅图片编辑</span>';
-      return '<tr class="image-model-row"><td><strong>' + escape(model.name) + '</strong><span class="model-kind">图片</span></td><td>' + escape(providerName) + '</td><td></td><td>' + control + '</td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
+      return cells + typeMark('图片') + '</td><td>' + control + '</td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
     }
-    return '<tr><td><strong>' + escape(model.name) + '</strong></td><td>' + escape(providerName) + '</td><td>' + editable(model, 'capacity', contextText(capacity)) + measureButton(model) + '</td><td><div class="model-current">' + editable(model, 'context', contextText(actual)) + '<svg class="context-arrow" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h13M11 5l5 5-5 5"/></svg><span class="context-effective" data-effective="' + escape(model.overrideKey) + '">' + contextText(Math.floor(actual * (model.effectivePercent ?? 95) / 100)) + '</span></div></td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
+    const actual = configuredWindow(model, capacity);
+    return cells + capacityCell(model, capacity) + '</td><td><div class="model-current">' + editable(model, 'context', contextText(actual)) + '<svg class="context-arrow" width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M3 10h13M11 5l5 5-5 5"/></svg><span class="context-effective" data-effective="' + escape(model.overrideKey) + '">' + contextText(Math.floor(actual * (model.effectivePercent ?? 95) / 100)) + '</span></div></td><td class="model-strength">' + strengthCell(model) + '</td></tr>';
   }).join('');
   for (const button of document.querySelectorAll('[data-measure]')) button.onclick = () => measureModel(models.find(model => model.id === button.dataset.measure));
-  for (const button of document.querySelectorAll('[data-edit]')) button.onclick = () => editModel(button, models.find(model => model.overrideKey === button.dataset.key));
   for (const select of document.querySelectorAll('.image-strength')) {
     const capability = capabilityFor(models.find(item => item.overrideKey === select.dataset.key), select.dataset.field);
     setChoices(select, explicitStrengths(capability).map(level => ({ value: level, label: strengthLabel(level) })), select.value);
@@ -477,6 +610,11 @@ $('#image-routing').onchange = () => { draft.imageRouting = $('#image-routing').
 $('#refresh-models').onclick = async () => {
   if (await flush() && !$('#refresh-models').disabled) await refreshCatalog(true);
 };
+$('#model-rows').onclick = event => {
+  const button = event.target.closest('button');
+  if (button?.hasAttribute('data-recheck')) recheckModel(button.closest('.effort-row').dataset.id);
+  else if (button?.dataset.edit) editModel(button, data.models.find(model => model.overrideKey === button.dataset.key));
+};
 $('#check-update').onclick = async () => {
   const button = $('#check-update'), label = button.querySelector('span');
   button.disabled = true;
@@ -484,12 +622,12 @@ $('#check-update').onclick = async () => {
     if (!await flush()) return;
     label.textContent = '正在检测…';
     const result = await api('update/check', {});
-    if (!result.version) { toast('已是最新版'); return; }
-    if (!confirm('发现新版本 v' + result.version + '，确认更新吗？\n\n保留现有设置和数据。更新后需重启客户端。')) return;
+    if (!result.version) { await ask('已是最新版', '当前版本 ' + $('#version').textContent + '，无需更新。'); return; }
+    if (!await ask('更新至 v' + result.version + '？', '现有设置和数据会保留。更新完成后，请完全退出客户端再重新打开。', '立即更新')) return;
     label.textContent = '正在更新…';
     const installed = await api('update/install', { version: result.version });
     $('#version').textContent = 'v' + installed.version;
-    alert('已更新至 v' + installed.version + '。请完全退出 ChatGPT，再从原入口启动。重新打开控制台即可使用新版设置。');
+    await ask('已更新至 v' + installed.version, '请完全退出 ChatGPT，再从原入口启动。重新打开控制台即可使用新版设置。');
   } catch (error) { toast(error.message); }
   finally { button.disabled = false; label.textContent = '检测更新'; }
 };

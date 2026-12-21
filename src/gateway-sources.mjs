@@ -35,7 +35,12 @@ export class GatewaySources {
     return this.settings.providers.filter(provider => provider.enabled).sort((a, b) => Number(b.id === this.settings.preferredProviderId) - Number(a.id === this.settings.preferredProviderId));
   }
   profile(id) { return this.settings.providers.find(provider => provider.id === id && provider.enabled); }
-  base(profile) { return profile.id === 'default' && this.baseOverride ? this.baseOverride : profile.baseUrl; }
+  base(profile) { return profile.id === 'default' && this.baseOverride ? this.baseOverride.replace(/\/+$/, '') : profile.baseUrl; }
+  alternateBase(profile) {
+    const base = this.base(profile);
+    if (/\/v1$/i.test(base)) return base.slice(0, -3);
+    return /\/v\d+(?:beta\d*)?$/i.test(base) ? null : base + '/v1';
+  }
   identity(profile) { return fingerprint({ ...profile, baseUrl: this.base(profile) }); }
   dispatcher(profile) {
     const key = profile.baseUrl + '\n' + (profile.id === 'default' ? this.transport : 'direct');
@@ -51,7 +56,7 @@ export class GatewaySources {
     const modelId = metadata._upstreamId || metadata.id;
     const protocol = this.protocols.get(profile)?.get(modelId);
     return { profile, metadata: protocol ? { ...metadata, _protocol: protocol } : metadata,
-      base: this.base(profile), dispatcher: this.dispatcher(profile), model: modelId };
+      base: metadata._alternateBase ? this.alternateBase(profile) : this.base(profile), dispatcher: this.dispatcher(profile), model: modelId };
   }
   sourceKey(profile) { return profile.id + '\n' + this.identity(profile); }
   transportKey({ profile, model }) { return this.sourceKey(profile) + '\n' + model; }
@@ -70,6 +75,13 @@ export class GatewaySources {
   rememberChat({ profile, model }) {
     if (!this.protocols.has(profile)) this.protocols.set(profile, new Map());
     this.protocols.get(profile).set(model, 'chat');
+    const saved = readJson(this.file) || this.saved;
+    const source = saved.sources?.find(s => s.id === profile.id && s.fingerprint === this.identity(profile));
+    const entry = source?.models.find(m => m.id === model);
+    if (!entry || entry._protocol === 'chat') return;
+    entry._protocol = 'chat';
+    this.saved = saved;
+    try { atomicPrivate(this.file, saved); } catch {} // Reuse the in-memory decision if the cache is locked.
   }
   searchProtocol({ profile, model }) {
     const record = this.saved.sources?.find(source => source.id === profile.id && source.fingerprint === this.identity(profile));
@@ -104,6 +116,7 @@ export class GatewaySources {
         const id = publicModelId(profile.id, original.id);
         if (byId.has(id)) throw new Error('Duplicate public model identity: ' + id);
         const model = { ...original, id, _providerId: profile.id, _upstreamId: original.id,
+          _alternateBase: record.alternateBase === true,
           _probedStrengths: capabilities[contextKey(profile.baseUrl, original.id)]?.strengths,
           _strengthOverrides: this.settings.strengthOverrides[overrideKey(profile.id, original.id)],
           // Older caches used this extension for every native request. Keep
@@ -128,10 +141,19 @@ export class GatewaySources {
       try {
         if (!profile.apiKey || !profile.baseUrl) throw new Error('API URL or Key is missing.');
         const timeout = AbortSignal.timeout(12000);
-        const up = await request(this.base(profile) + '/models', { dispatcher: this.dispatcher(profile),
+        const fetchCatalog = base => request(base + '/models', { dispatcher: this.dispatcher(profile),
           headers: { authorization: 'Bearer ' + profile.apiKey, accept: 'application/json', 'accept-encoding': 'identity' },
           signal: signal ? AbortSignal.any([signal, timeout]) : timeout, headersTimeout: 12000, bodyTimeout: 12000 });
-        const body = await up.body.text();
+        const base = this.base(profile), alternate = this.alternateBase(profile);
+        let alternateBase = Boolean(previous?.alternateBase && alternate);
+        let up = await fetchCatalog(alternateBase ? alternate : base);
+        let body = await up.body.text();
+        // Resolve the prefix on the read-only catalog, never by replaying a generation.
+        if (alternate && ([404,405].includes(up.statusCode) || up.statusCode === 200 && /^\s*<(?:!doctype|html)/i.test(body))) {
+          alternateBase = !alternateBase;
+          up = await fetchCatalog(alternateBase ? alternate : base);
+          body = await up.body.text();
+        }
         if (up.statusCode < 200 || up.statusCode >= 300) throw Object.assign(new Error('HTTP ' + up.statusCode), { code: 'model_catalog_http_error', status: up.statusCode });
         const data = JSON.parse(body), ids = new Set();
         const models = (data.data || []).filter(item => typeof item?.id === 'string' && item.id && item.id.length <= 500 && !ids.has(item.id) && ids.add(item.id))
@@ -139,6 +161,7 @@ export class GatewaySources {
         if (!models.length) throw Object.assign(new Error('Gateway returned no models.'), { code: 'model_catalog_empty' });
         const nativeHeaderPrefix = Object.keys(up.headers).some(name => /^x-bifrost-/i.test(name)) ? 'x-bf-eh-' : '';
         const record = { id: profile.id, fingerprint: this.identity(profile), checkedAt: new Date().toISOString(), models, nativeHeaderPrefix };
+        if (alternateBase) record.alternateBase = true;
         records.push(record); Object.assign(status, { ready: true, checkedAt: record.checkedAt, models: models.length });
       } catch (error) {
         if (signal?.aborted) return;

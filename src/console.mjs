@@ -11,7 +11,7 @@ import { readEnvFile, readSettings, publicSettings, saveSettings, settingsRevisi
 import { officialModels, rememberContexts, contextKey, applyContext, DEFAULT_CONTEXT_WINDOW, MAX_DEFAULT_CONTEXT_WINDOW } from './model-context.mjs';
 import { imageOnlyModel, imageCapabilities, automaticImageCandidates } from './image-compat.mjs';
 import { modelStrengths } from './model-strength.mjs';
-import { probeModels, probeCapacity } from './model-probe.mjs';
+import { probeModels, probeCapacity, specialModelType } from './model-probe.mjs';
 import { cleanManagedLogs, createDiagnosticLog, describeError, errorDetails } from './diagnostics.mjs';
 import { listenBrowserLoopback } from './transport.mjs';
 
@@ -61,7 +61,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
     if (open) await opener(reusedUrl);
     return { reused: true, url: reusedUrl, close: async () => {} };
   }
-  let settings = readSettings(root, env), refresh = null, refreshRevision;
+  let settings = readSettings(root, env), refresh = null, refreshRevision, activeRecheck;
   const views = new Set(), lifetime = new AbortController();
   let idleTimer, closing;
   const close = () => closing ||= new Promise(resolve => {
@@ -86,7 +86,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
     const official = officialModels(root);
     const template = readJson(path.join(root, 'assets/model-template.json'), {}).models?.[0] || { context_window: 128000 };
     const capacities = rememberContexts({ file: path.join(root, 'data/cache/model-contexts.json'), pool,
-      models: pool.models.filter(model => !imageOnlyModel(model)) });
+      models: pool.models.filter(model => !imageOnlyModel(model) && !specialModelType(model)) });
     return pool.models.map(model => {
       const profile = pool.profile(model._providerId), record = capacities.entries[contextKey(profile.baseUrl, model._upstreamId)];
       const selected = settings.defaultImageModel;
@@ -94,6 +94,9 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
         || selected?.providerId === profile.id && selected.modelId === model._upstreamId;
       const image = imageCapabilities(configuredImage ? { ...model, _configuredImage: true } : model);
       const key = overrideKey(profile.id, model._upstreamId);
+      const typeLabel = !image.known && specialModelType(model);
+      if (typeLabel) return { id: model.id, name: model._upstreamId, providerId: profile.id, providerName: profile.name,
+        overrideKey: key, kind: 'special', typeLabel };
       const capacity = settings.modelCapacities[key] || record?.capacity || DEFAULT_CONTEXT_WINDOW;
       const leaf = model._upstreamId.split('/').at(-1).toLowerCase();
       const native = official.find(item => item.slug?.toLowerCase() === leaf);
@@ -102,26 +105,46 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
         image, strengths: modelStrengths(model, official, record?.strengths, settings.strengthOverrides[key]),
         ...(settings.strengthOverrides[key] && { detectedStrengths: modelStrengths(model, official, record?.strengths, {}) }),
         detectedCapacity: record?.capacity || DEFAULT_CONTEXT_WINDOW,
-        capacity, capacitySource: settings.modelCapacities[key] ? 'manual' : record?.source || 'unreported', limit: resolved.context_window,
+        capacity, capacitySource: record?.source || 'unreported', limit: resolved.context_window,
         maxDefaultContextWindow: MAX_DEFAULT_CONTEXT_WINDOW,
         effectivePercent: resolved.effective_context_window_percent ?? 95,
         effective: Math.floor(resolved.context_window * (resolved.effective_context_window_percent ?? 95) / 100) };
     });
   }
-  function refreshModels() {
+  const progress = new Map();
+  function publish(value) {
+    if (!views.size) return;
+    const packet = 'data: ' + JSON.stringify(value) + '\n\n';
+    for (const view of views) view.write(packet);
+  }
+  function refreshModels(manual = false, recheck) {
     const revision = settingsRevision(readSettings(root, readEnvFile(path.join(root, 'data/.env'))));
-    if (refresh && refreshRevision !== revision) return refresh.then(refreshModels, refreshModels);
+    if (refresh && (recheck !== activeRecheck || refreshRevision !== revision)) {
+      const again = () => refreshModels(manual, recheck);
+      return refresh.then(again, again);
+    }
     if (!refresh) refresh = (async () => {
       refreshRevision = revision;
+      activeRecheck = recheck;
       env = readEnvFile(path.join(root, 'data/.env'));
       const transport = process.platform === 'win32' ? env.GATEWAY_TRANSPORT : 'direct';
       const pool = new GatewaySources(root, env, { transport, tunnelPort: Number(env.GATEWAY_TUNNEL_PORT || 18003) });
       try {
         pool.loadCached(readJson(path.join(root, 'data/cache/catalog-state.json'), {}));
-        await pool.discover({ signal: lifetime.signal });
-        await probeModels(pool, { signal: lifetime.signal });
+        if (!recheck) await pool.discover({ signal: lifetime.signal });
+        else if (!pool.modelsById.has(recheck)) throw new Error('模型已变更，请刷新模型目录。');
+        await probeModels(pool, { signal: lifetime.signal, manual, recheck,
+          onStart(ids) {
+            for (const id of ids) progress.set(id, null);
+            if (!recheck && views.size) publish({ models: models(pool), pending: ids });
+          },
+          onResult(id, reasoning) {
+            progress.set(id, reasoning);
+            publish({ id, reasoning });
+          }
+        });
       } finally { if (lifetime.signal.aborted) pool.destroy(); else await pool.close(); }
-    })().finally(() => { refresh = null; });
+    })().finally(() => { progress.clear(); refresh = null; });
     return refresh;
   }
   async function state() {
@@ -135,7 +158,14 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
         const profile = pool.profile(model._providerId);
         return [profile.imageModel, profile.imageEditModel].includes(model._upstreamId) ? { ...model, _configuredImage: true } : model;
       });
-      return { version, officialEntryAvailable: process.platform !== 'linux', configurationSaved: fs.existsSync(path.join(root, 'data/providers.json')), settings: publicSettings(settings), models: models(pool), runtime: await runtime(),
+      const health = await runtime();
+      const rows = models(pool);
+      for (const model of rows) if (progress.has(model.id)) {
+        const effort = progress.get(model.id);
+        if (effort) (model.detectedStrengths || model.strengths).reasoning = effort;
+        else model.checking = true;
+      }
+      return { version, officialEntryAvailable: process.platform !== 'linux', configurationSaved: fs.existsSync(path.join(root, 'data/providers.json')), settings: publicSettings(settings), models: rows, runtime: health,
         automaticImageModels: automaticImageCandidates(imageModels, 'generations', 'gpt-image-2').map(model => model.id),
         sources: settings.providers.map(profile => {
           const cached = pool.sources.find(item => item.id === profile.id);
@@ -185,11 +215,12 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           env = readEnvFile(path.join(root, 'data/.env'));
           const previous = readSettings(root, env);
           settings = saveSettings(root, value, env);
-          const addedSource = settings.providers.some(profile => profile.enabled && !previous.providers.some(old =>
-            old.enabled && old.id === profile.id && old.baseUrl === profile.baseUrl && old.apiKey === profile.apiKey));
+          const addedIds = settings.providers.filter(profile => profile.enabled && !previous.providers.some(old =>
+            old.enabled && old.id === profile.id && old.baseUrl === profile.baseUrl && old.apiKey === profile.apiKey)).map(p => p.id);
+          const addedSource = addedIds.length > 0;
           if (url.searchParams.has('auto')) {
             if (addedSource) pendingCatalog = refreshModels().catch(() => {});
-            return json(res, 200, { settings: publicSettings(settings), addedSource });
+            return json(res, 200, { settings: publicSettings(settings), addedSource, addedIds });
           }
           if (addedSource) await refreshModels();
           return json(res, 200, await state());
@@ -204,14 +235,30 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           try {
             pool.loadCached(readJson(path.join(root, 'data/cache/catalog-state.json'), {}));
             const model = pool.models.find(item => item.id === value.id);
-            if (!model || imageOnlyModel(model) || value.revision !== settingsRevision(pool.settings))
+            if (!model || imageOnlyModel(model) || specialModelType(model) || value.revision !== settingsRevision(pool.settings))
               return json(res, 409, { error: '模型或设置已变更，请刷新后再试。' });
             const capacity = await probeCapacity(pool, model, lifetime.signal);
+            const key = overrideKey(model._providerId, model._upstreamId);
+            if (pool.settings.modelCapacities[key]) {
+              const latest = readSettings(root, currentEnv);
+              const source = latest.providers.find(p => p.id === model._providerId);
+              if (!source || source.baseUrl !== pool.profile(model._providerId).baseUrl ||
+                  latest.modelCapacities[key] !== pool.settings.modelCapacities[key])
+                return json(res, 409, { error: '检测期间设置已变更，保留最新设置。' });
+              delete latest.modelCapacities[key];
+              settings = saveSettings(root, latest, currentEnv);
+              return json(res, 200, { capacity, revision: settingsRevision(settings) });
+            }
             return json(res, 200, { capacity });
           } finally { measuring = false; pool.destroy(); }
         }
-        if (req.method === 'POST' && url.pathname === '/api/refresh') {
-          await refreshModels(); return json(res, 200, await state());
+        if (req.method === 'POST' && ['/api/refresh', '/api/recheck'].includes(url.pathname)) {
+          if (url.pathname === '/api/recheck') {
+            const { id } = await requestBody(req);
+            if (!id || typeof id !== 'string') return json(res, 400, { error: '请选择需要检测的模型。' });
+            await refreshModels(true, id);
+          } else await refreshModels(true);
+          return json(res, 200, await state());
         }
         if (req.method === 'POST' && url.pathname === '/api/update/check') {
           if (installing) return json(res, 409, { error: '正在更新，请稍候。' });
