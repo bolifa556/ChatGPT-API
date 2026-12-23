@@ -56,7 +56,7 @@ const server = http.createServer(async (req, res) => {
   const effort = body.reasoning?.effort || body.reasoning_effort;
   assert(['low','medium','high','xhigh','max','invalid_probe'].includes(effort));
   counts.set(id, (counts.get(id) || 0) + 1);
-  if (id === 'Vendor/slow') await holdProbe;
+  if (id.startsWith('Vendor/slow')) await holdProbe;
   active++; peak = Math.max(peak, active);
   res.once('close', () => { active--; });
   await new Promise(resolve => setTimeout(resolve, 15));
@@ -251,6 +251,18 @@ try {
   assert.equal((await event()).id, 'Vendor/slow');
   assert.equal((await refreshing).status, 200);
   await reader.cancel();
+  // The list must arrive even without the progress stream.
+  ids.push('Vendor/slow-second');
+  holdProbe = new Promise(resolve => { release = resolve; });
+  try {
+    const first = await (await api('refresh?catalog', {})).json();
+    assert(first.catalogProgress && first.checking);
+    assert.equal(first.models.find(m => m.id === 'Vendor/slow-second').checking, true);
+    assert.equal(first.models.find(m => m.id === 'Vendor/quick').checking, undefined);
+  } finally { release(); }
+  const complete = await (await api('state?ready')).json();
+  assert(!complete.checking);
+  assert.equal(complete.models.find(m => m.id === 'Vendor/slow-second').strengths.reasoning.status, 'known');
   const configured = state.models.find(model => model.name === 'Vendor/new');
   assert.equal(configured.capacity, 64000); assert.equal(configured.limit, 2000000); assert.equal(configured.effective, 1900000);
   assert.deepEqual(configured.strengths.reasoning.levels, ['low', 'high']);

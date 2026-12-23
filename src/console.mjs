@@ -20,6 +20,20 @@ const readJson = (file, fallback = null) => { try { return JSON.parse(fs.readFil
 const json = (res, status, value) => { res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' }); res.end(JSON.stringify(value)); };
 const BROWSER_OPEN_MS = 30000;
 const LAST_PAGE_MS = 1500;
+// Updated files need a fresh process because Node caches imported modules.
+async function updatedConsole(root) {
+  const child = spawn(process.execPath, [path.join(root, 'src/console.mjs'), '--handoff'], {
+    env: { ...process.env, CHATGPT_API_ROOT: root }, detached: true, windowsHide: true,
+    stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+  });
+  try {
+    const [url] = await once(child, 'message', { signal: AbortSignal.timeout(8000) });
+    return url;
+  } finally {
+    if (child.connected) child.disconnect();
+    child.unref();
+  }
+}
 export async function openBrowser(url) {
   const command = process.platform === 'win32' ? ['rundll32.exe', ['url.dll,FileProtocolHandler', url]]
     : process.platform === 'darwin' ? ['/usr/bin/open', [url]] : ['xdg-open', [url]];
@@ -117,37 +131,43 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
     const packet = 'data: ' + JSON.stringify(value) + '\n\n';
     for (const view of views) view.write(packet);
   }
-  function refreshModels(manual = false, recheck) {
+  let catalogReady;
+  function refreshModels(manual = false, recheck, listFirst = false) {
     const revision = settingsRevision(readSettings(root, readEnvFile(path.join(root, 'data/.env'))));
     if (refresh && (recheck !== activeRecheck || refreshRevision !== revision)) {
-      const again = () => refreshModels(manual, recheck);
+      const again = () => refreshModels(manual, recheck, listFirst);
       return refresh.then(again, again);
     }
-    if (!refresh) refresh = (async () => {
-      refreshRevision = revision;
-      activeRecheck = recheck;
-      env = readEnvFile(path.join(root, 'data/.env'));
-      const transport = process.platform === 'win32' ? env.GATEWAY_TRANSPORT : 'direct';
-      const pool = new GatewaySources(root, env, { transport, tunnelPort: Number(env.GATEWAY_TUNNEL_PORT || 18003) });
-      try {
-        pool.loadCached(readJson(path.join(root, 'data/cache/catalog-state.json'), {}));
-        if (!recheck) await pool.discover({ signal: lifetime.signal });
-        else if (!pool.modelsById.has(recheck)) throw new Error('模型已变更，请刷新模型目录。');
-        await probeModels(pool, { signal: lifetime.signal, manual, recheck,
-          onStart(ids) {
-            for (const id of ids) progress.set(id, null);
-            if (!recheck && views.size) publish({ models: models(pool), pending: ids });
-          },
-          onResult(id, reasoning) {
-            progress.set(id, reasoning);
-            publish({ id, reasoning });
-          }
-        });
-      } finally { if (lifetime.signal.aborted) pool.destroy(); else await pool.close(); }
-    })().finally(() => { progress.clear(); refresh = null; });
-    return refresh;
+    if (!refresh) {
+      let listed;
+      catalogReady = new Promise(resolve => { listed = resolve; });
+      refresh = (async () => {
+        refreshRevision = revision;
+        activeRecheck = recheck;
+        env = readEnvFile(path.join(root, 'data/.env'));
+        const transport = process.platform === 'win32' ? env.GATEWAY_TRANSPORT : 'direct';
+        const pool = new GatewaySources(root, env, { transport, tunnelPort: Number(env.GATEWAY_TUNNEL_PORT || 18003) });
+        try {
+          pool.loadCached(readJson(path.join(root, 'data/cache/catalog-state.json'), {}));
+          if (!recheck) await pool.discover({ signal: lifetime.signal });
+          else if (!pool.modelsById.has(recheck)) throw new Error('模型已变更，请刷新模型目录。');
+          await probeModels(pool, { signal: lifetime.signal, manual, recheck,
+            onStart(ids) {
+              for (const id of ids) progress.set(id, null);
+              listed();
+              if (!recheck && views.size) publish({ models: models(pool), pending: ids });
+            },
+            onResult(id, reasoning) {
+              progress.set(id, reasoning);
+              publish({ id, reasoning });
+            }
+          });
+        } finally { if (lifetime.signal.aborted) pool.destroy(); else await pool.close(); }
+      })().finally(() => { progress.clear(); refresh = null; });
+    }
+    return listFirst ? Promise.race([catalogReady, refresh]) : refresh;
   }
-  async function state() {
+  async function state(catalogOnly = false) {
     env = readEnvFile(path.join(root, 'data/.env'));
     settings = readSettings(root, env);
     const pool = new GatewaySources(root, env);
@@ -158,14 +178,14 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
         const profile = pool.profile(model._providerId);
         return [profile.imageModel, profile.imageEditModel].includes(model._upstreamId) ? { ...model, _configuredImage: true } : model;
       });
-      const health = await runtime();
+      const health = catalogOnly ? undefined : await runtime();
       const rows = models(pool);
       for (const model of rows) if (progress.has(model.id)) {
         const effort = progress.get(model.id);
         if (effort) (model.detectedStrengths || model.strengths).reasoning = effort;
         else model.checking = true;
       }
-      return { version, officialEntryAvailable: process.platform !== 'linux', configurationSaved: fs.existsSync(path.join(root, 'data/providers.json')), settings: publicSettings(settings), models: rows, runtime: health,
+      return { version, catalogProgress: true, checking: Boolean(refresh), officialEntryAvailable: process.platform !== 'linux', configurationSaved: fs.existsSync(path.join(root, 'data/providers.json')), settings: publicSettings(settings), models: rows, runtime: health,
         automaticImageModels: automaticImageCandidates(imageModels, 'generations', 'gpt-image-2').map(model => model.id),
         sources: settings.providers.map(profile => {
           const cached = pool.sources.find(item => item.id === profile.id);
@@ -196,7 +216,15 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
           return json(res, 200, { service: 'chatgpt-api-console', version: runningVersion, identity, buildId });
         }
         if (req.method === 'GET' && url.pathname === '/api/state') {
-          if (url.searchParams.has('ready')) await Promise.all([pendingCatalog, refresh]);
+          if (url.searchParams.has('catalog')) {
+            await pendingCatalog;
+            return json(res, 200, await state(true));
+          }
+          if (url.searchParams.has('ready')) {
+            await pendingCatalog;
+            await refresh;
+            return json(res, 200, await state(true));
+          }
           return json(res, 200, await state());
         }
         if (req.method === 'POST' && url.pathname === '/api/keys/reveal') {
@@ -219,7 +247,7 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
             old.enabled && old.id === profile.id && old.baseUrl === profile.baseUrl && old.apiKey === profile.apiKey)).map(p => p.id);
           const addedSource = addedIds.length > 0;
           if (url.searchParams.has('auto')) {
-            if (addedSource) pendingCatalog = refreshModels().catch(() => {});
+            if (addedSource) pendingCatalog = refreshModels(false, undefined, true).catch(() => {});
             return json(res, 200, { settings: publicSettings(settings), addedSource, addedIds });
           }
           if (addedSource) await refreshModels();
@@ -257,6 +285,9 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
             const { id } = await requestBody(req);
             if (!id || typeof id !== 'string') return json(res, 400, { error: '请选择需要检测的模型。' });
             await refreshModels(true, id);
+          } else if (url.searchParams.has('catalog')) {
+            await refreshModels(true, undefined, true);
+            return json(res, 200, await state(true));
           } else await refreshModels(true);
           return json(res, 200, await state());
         }
@@ -277,7 +308,8 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
             await installUpdate(root, update, version);
             version = update.version;
             available = null;
-            return json(res, 200, { version });
+            const next = await updatedConsole(root).catch(() => null);
+            return json(res, 200, { version, next });
           } finally {
             installing = false;
             if (!views.size) idle(LAST_PAGE_MS);
@@ -317,7 +349,8 @@ export async function startConsole({ root = process.env.CHATGPT_API_ROOT || modu
   return { server, url, close };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  startConsole({ open: !process.argv.includes('--no-open') }).catch(error => {
+  const handoff = process.send && process.argv.includes('--handoff');
+  startConsole({ open: !process.argv.includes('--no-open'), opener: handoff ? url => process.send(url) : openBrowser }).catch(error => {
     createDiagnosticLog(path.join(process.env.CHATGPT_API_ROOT || moduleRoot, 'data/logs/console-stderr.log'))(JSON.stringify(errorDetails(error)));
     console.error('无法打开控制台：' + describeError(error)); process.exitCode = 1;
   });

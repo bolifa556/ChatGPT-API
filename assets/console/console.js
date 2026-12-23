@@ -9,12 +9,12 @@ function connectLifetime() {
   lifetime = new AbortController();
   fetch('/api/lifetime', { headers: { authorization: 'Bearer ' + token }, signal: lifetime.signal }).then(async response => {
     if (!response.ok) return;
-    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    const reader = response.body.getReader(), decoder = new TextDecoder();
     let buffer = '';
     for (;;) {
       const { value, done } = await reader.read();
       if (done) break;
-      const packets = (buffer + value).split('\n\n');
+      const packets = (buffer + decoder.decode(value, { stream: true })).split('\n\n');
       buffer = packets.pop();
       for (const packet of packets) if (data && packet.startsWith('data: ')) progressEvent(JSON.parse(packet.slice(6)));
     }
@@ -27,6 +27,7 @@ window.addEventListener('pagehide', () => {
   lifetime.abort();
 });
 window.addEventListener('pageshow', event => { if (event.persisted) connectLifetime(); });
+const justUpdated = location.search === '?updated';
 history.replaceState(null, '', location.pathname);
 let data, draft, dirty = false, saving, saveTimer, toastTimer, refreshing = 0;
 const savedKeyMask = '••••••••••••••••';
@@ -188,12 +189,21 @@ async function refreshCatalog(manual, ids = []) {
   for (const id of ids) checkingSources.add(id);
   if (ids.length) updateBadges();
   try {
-    const result = manual ? await api('refresh', {}) : await api('state?ready');
+    let result = manual ? await api('refresh?catalog', {}) : await api('state?catalog');
     if (ticket !== refreshing) return;
-    Object.assign(data, { models: result.models, sources: result.sources, automaticImageModels: result.automaticImageModels });
-    if (!$('#sources').contains(document.activeElement)) renderSources();
-    if (!$('.model-editor')) renderModels();
-    updateCounts();
+    checkingSources.clear();
+    const display = () => {
+      Object.assign(data, { models: result.models, sources: result.sources, automaticImageModels: result.automaticImageModels });
+      if (!$('#sources').contains(document.activeElement)) renderSources();
+      else updateBadges();
+      if (!$('.model-editor')) renderModels();
+      updateCounts();
+    };
+    display();
+    if (result.checking) {
+      result = await api('state?ready');
+      if (ticket === refreshing) display();
+    }
   } catch (error) { toast(error.message); }
   finally {
     if (ticket === refreshing) {
@@ -475,7 +485,7 @@ function strengthCell(model) {
     }[effort?.reason];
     const busy = model.checking || rechecking.has(model.id);
     const value = editable(model, 'reasoning', text(effort), 'strength-levels', hint || (effort?.status === 'unknown' ? '接口返回的信息不足以确认档位。' : ''));
-    return '<div class="effort-row" data-id="' + escape(model.id) + '">' + (busy ? '<span role="status" class="model-note">正在检测…</span>' :
+    return '<div class="effort-row" data-id="' + escape(model.id) + '">' + (busy ? '<span role="status" class="model-note">检测中…</span>' :
       value + '<button type="button" class="measure" data-recheck aria-label="检测 ' + escape(model.name) + ' 的思考强度">检测</button>') + '</div>';
   }
   const choice = draft.imageStrengths?.[model.overrideKey] || {};
@@ -627,8 +637,19 @@ $('#check-update').onclick = async () => {
     label.textContent = '正在更新…';
     const installed = await api('update/install', { version: result.version });
     $('#version').textContent = 'v' + installed.version;
-    await ask('已更新至 v' + installed.version, '请完全退出 ChatGPT，再从原入口启动。重新打开控制台即可使用新版设置。');
+    if (installed.next) {
+      const next = new URL(installed.next);
+      next.search = '?updated';
+      location.replace(next);
+      return;
+    }
+    await ask('已更新至 v' + installed.version, '请关闭所有控制台标签页，重新打开控制台。完全退出 ChatGPT 后再从原入口启动。');
   } catch (error) { toast(error.message); }
   finally { button.disabled = false; label.textContent = '检测更新'; }
 };
-api('state').then(render).catch(error => { $('#load-error').textContent = error.message; $('#load-error').hidden = false; });
+api('state').then(result => {
+  if (!result.catalogProgress) throw new Error('控制台后台仍在运行旧版本。请关闭所有控制台标签页，再从控制台入口重新打开。');
+  render(result);
+  if (justUpdated) ask('已更新至 v' + result.version, '请完全退出 ChatGPT，再从原入口启动。');
+  if (result.checking) refreshCatalog(false);
+}).catch(error => { $('#load-error').textContent = error.message; $('#load-error').hidden = false; });

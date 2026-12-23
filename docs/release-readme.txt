@@ -1,4 +1,4 @@
-ChatGPT API 3.3.5 — Windows x64
+ChatGPT API 3.3.6 — Windows x64
 
 安装
 1. 安装官方 ChatGPT/Codex 桌面客户端。
